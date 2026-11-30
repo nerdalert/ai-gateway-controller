@@ -1,14 +1,128 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRecorderTracksStreamCompletionAndUpstreamCancellationSeparatelyFromReceipts(t *testing.T) {
+	oldObservationPath, oldStreamOutcomePath := observationPath, streamOutcomePath
+	defer func() {
+		observationPath, streamOutcomePath = oldObservationPath, oldStreamOutcomePath
+	}()
+	observationPath = filepath.Join(t.TempDir(), "requests.jsonl")
+	streamOutcomePath = filepath.Join(filepath.Dir(observationPath), "stream-outcomes.jsonl")
+	config := recorderConfig{
+		provider: "proof-a", providerLabel: "proof-a", responseMode: "openai",
+		requestIDPattern:   regexp.MustCompile(`^[A-Za-z0-9._-]{1,80}$`),
+		recordObservations: true, streamEventDelay: 25 * time.Millisecond,
+	}
+	server := httptest.NewServer(http.HandlerFunc(config.handleInference))
+	defer server.Close()
+
+	requestBody := `{"model":"mock-openai-model","messages":[{"role":"user","content":"cancel fixture"}],"stream":true}`
+	ctx, cancel := context.WithCancel(t.Context())
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Translation-Request-Id", "cancel-request")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatalf("start cancellation fixture stream: %v", err)
+	}
+	line, err := bufio.NewReader(response.Body).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "data: ") {
+		cancel()
+		_ = response.Body.Close()
+		t.Fatalf("read first SSE event: line=%q err=%v", line, err)
+	}
+	cancel()
+	_ = response.Body.Close()
+	waitForStreamOutcomes(t, streamOutcomePath, 1)
+
+	request, err = http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Translation-Request-Id", "complete-request")
+	response, err = server.Client().Do(request)
+	if err != nil {
+		t.Fatalf("start completion fixture stream: %v", err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil || !strings.HasSuffix(string(body), "data: [DONE]\n\n") {
+		t.Fatalf("completion fixture did not deliver [DONE]: err=%v", err)
+	}
+	waitForStreamOutcomes(t, streamOutcomePath, 2)
+
+	receipts := readJSONLines[recordedRequest](t, observationPath)
+	if len(receipts) != 2 || receipts[0].RequestID != "cancel-request" || receipts[1].RequestID != "complete-request" {
+		t.Fatalf("request receipts = %#v, want exactly one receipt per request", receipts)
+	}
+	outcomes := readJSONLines[recordedStreamOutcome](t, streamOutcomePath)
+	if len(outcomes) != 2 {
+		t.Fatalf("stream outcomes = %d, want one for each SSE request", len(outcomes))
+	}
+	if outcomes[0].RequestID != "cancel-request" || outcomes[0].Completed || !outcomes[0].UpstreamCanceled {
+		t.Fatalf("canceled stream outcome = %#v", outcomes[0])
+	}
+	if outcomes[1].RequestID != "complete-request" || !outcomes[1].Completed || outcomes[1].UpstreamCanceled || outcomes[1].LastEvent != "DONE" {
+		t.Fatalf("completed stream outcome = %#v", outcomes[1])
+	}
+
+	endpoint := httptest.NewRecorder()
+	handleStreamOutcomes(endpoint, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/__test/stream-outcomes", nil))
+	if endpoint.Code != http.StatusOK || len(strings.Split(strings.TrimSpace(endpoint.Body.String()), "\n")) != 2 {
+		t.Fatalf("stream outcome endpoint status=%d lines=%d", endpoint.Code, len(strings.Split(strings.TrimSpace(endpoint.Body.String()), "\n")))
+	}
+}
+
+func waitForStreamOutcomes(t *testing.T, path string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if values := readJSONLines[recordedStreamOutcome](t, path); len(values) >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("stream outcomes did not reach %d records before timeout", want)
+}
+
+func readJSONLines[T any](t *testing.T, path string) []T {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("read JSONL fixture %s: %v", path, err)
+	}
+	var values []T
+	for lineNumber, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var value T
+		if err := json.Unmarshal([]byte(line), &value); err != nil {
+			t.Fatalf("decode JSONL fixture %s line %d: %v", path, lineNumber+1, err)
+		}
+		values = append(values, value)
+	}
+	return values
+}
 
 func TestSafeRoutingDiagnosticAcceptsOnlyBoundedHarnessIDs(t *testing.T) {
 	t.Parallel()
@@ -133,7 +247,7 @@ func TestOpenAILargeJSONFixtureExceedsTranslationResponseLimit(t *testing.T) {
 		}},
 	}
 	response := httptest.NewRecorder()
-	writeOpenAIResponse(response, requestBody)
+	writeOpenAIResponse(t.Context(), response, requestBody)
 
 	var decoded openAIResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
@@ -159,7 +273,7 @@ func TestOpenAIUnderLimitJSONFixtureRemainsLargeButBounded(t *testing.T) {
 		}},
 	}
 	response := httptest.NewRecorder()
-	writeOpenAIResponse(response, requestBody)
+	writeOpenAIResponse(t.Context(), response, requestBody)
 
 	var decoded openAIResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {

@@ -418,17 +418,341 @@ spec:
                   distributed to Praxis.
                 format: int64
                 type: integer
+              pendingProviderWithdrawals:
+                description: |-
+                  PendingProviderWithdrawals records native provider routes that were
+                  removed from ResolvedRouting but may still be present in the serving
+                  Praxis revision. AIGC retains each provider's transport until MaaS
+                  acknowledges the current routing revision and ExternalModel resourceVersion
+                  for the recorded Gateway.
+                items:
+                  description: |-
+                    ExternalModelProviderWithdrawalStatus identifies a provider route that must
+                    remain available until the current routing snapshot has a serving acknowledgement.
+                  properties:
+                    gateway:
+                      description: Gateway identifies the serving revision that must
+                        stop referencing Provider.
+                      properties:
+                        name:
+                          description: Name is the resource name, a Kubernetes DNS
+                            subdomain.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                          type: string
+                        namespace:
+                          description: Namespace is the resource namespace, a Kubernetes
+                            DNS label.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      type: object
+                    provider:
+                      description: Provider identifies the removed ExternalProvider.
+                      properties:
+                        name:
+                          description: Name is the resource name, a Kubernetes DNS
+                            subdomain.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                          type: string
+                        namespace:
+                          description: Namespace is the resource namespace, a Kubernetes
+                            DNS label.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      type: object
+                    providerUID:
+                      description: ProviderUID distinguishes a provider recreated
+                        with the same name.
+                      type: string
+                  required:
+                  - gateway
+                  - provider
+                  - providerUID
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               phase:
                 description: |-
                   Phase represents the current reconciliation phase.
-                  Ready: all networking resources created successfully.
+                  Ready: the provider facts are valid and, for native Praxis, MaaS reports
+                  the current routing revision serving with model authorization ready.
                   Failed: reconciliation error (e.g., missing ExternalProvider, missing Secret).
-                  This reflects controller reconciliation state, not runtime request health.
+                  This reflects controller reconciliation state, not successful inference health.
                 enum:
                 - Pending
                 - Ready
                 - Failed
                 type: string
+              resolvedRouting:
+                description: |-
+                  ResolvedRouting contains provider facts after AIGC has validated the
+                  ExternalModel, provider references, API formats, paths, transport trust,
+                  and credential references. It is an input to MaaS-owned native Praxis
+                  configuration; it does not attest that any Proxy is serving the revision.
+                  Credential data is never copied into status. Only Kubernetes Secret
+                  references and resource identities are recorded.
+                items:
+                  description: |-
+                    ExternalModelResolvedRoutingStatus is the validated routing snapshot for a
+                    Gateway attachment. Revision is a deterministic digest over the current
+                    model/provider generations, resolved route facts, and Secret identities.
+                    MaaS must treat it as desired input until its own Proxy/Policy serving gate
+                    confirms the same revision.
+                  properties:
+                    modelName:
+                      description: ModelName is the client-facing model identity used
+                        for selection.
+                      minLength: 1
+                      type: string
+                    name:
+                      description: Name is the resource name, a Kubernetes DNS subdomain.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                      type: string
+                    namespace:
+                      description: Namespace is the resource namespace, a Kubernetes
+                        DNS label.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration and SourceUID identify the ExternalModel revision
+                        resolved by AIGC.
+                      format: int64
+                      minimum: 1
+                      type: integer
+                    providers:
+                      description: |-
+                        Providers are the enabled provider candidates for ModelName. The list is
+                        sorted by provider namespace/name and contains Secret references only. An
+                        empty list is an explicit, revisioned withdrawal for this Gateway.
+                      items:
+                        description: ExternalModelResolvedProviderStatus is one validated
+                          provider candidate.
+                        properties:
+                          apiFormat:
+                            description: APIFormat is the validated provider request/response
+                              API format.
+                            type: string
+                          authentication:
+                            description: |-
+                              Authentication identifies the provider-boundary credential reference and
+                              header. It contains no credential data.
+                            properties:
+                              header:
+                                type: string
+                              key:
+                                type: string
+                              secretRef:
+                                description: |-
+                                  SecretRef and its UID/resourceVersion identify the exact credential bytes
+                                  the consumer must read. SourceSecretRef identity lets it detect rotation
+                                  while AIGC's tenant-local credential copy is being refreshed.
+                                properties:
+                                  name:
+                                    description: Name is the resource name, a Kubernetes
+                                      DNS subdomain.
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                                    type: string
+                                  namespace:
+                                    description: Namespace is the resource namespace,
+                                      a Kubernetes DNS label.
+                                    maxLength: 63
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - name
+                                - namespace
+                                type: object
+                              secretResourceVersion:
+                                minLength: 1
+                                type: string
+                              secretUID:
+                                minLength: 1
+                                type: string
+                              sourceSecretRef:
+                                description: NamespacedObjectReference identifies
+                                  a Gateway or HTTPRoute by its full identity.
+                                properties:
+                                  name:
+                                    description: Name is the resource name, a Kubernetes
+                                      DNS subdomain.
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                                    type: string
+                                  namespace:
+                                    description: Namespace is the resource namespace,
+                                      a Kubernetes DNS label.
+                                    maxLength: 63
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - name
+                                - namespace
+                                type: object
+                              sourceSecretResourceVersion:
+                                type: string
+                              sourceSecretUID:
+                                type: string
+                              strategy:
+                                type: string
+                            required:
+                            - key
+                            - secretRef
+                            - secretResourceVersion
+                            - secretUID
+                            - sourceSecretRef
+                            - sourceSecretResourceVersion
+                            - sourceSecretUID
+                            - strategy
+                            type: object
+                          endpoint:
+                            description: |-
+                              Endpoint is the ExternalProvider FQDN without a scheme or path. Provider
+                              traffic uses TLS; this host is the HTTP authority and TLS SNI/server name.
+                            type: string
+                          path:
+                            description: |-
+                              Path is the fully resolved provider request path, including any deployment
+                              or target-model components configured on the ExternalModel binding.
+                            type: string
+                          port:
+                            description: Port is the configured TLS port, defaulting
+                              to 443.
+                            format: int64
+                            type: integer
+                          provider:
+                            description: Provider is the ExternalProvider whose current
+                              generation produced this route.
+                            properties:
+                              name:
+                                description: Name is the resource name, a Kubernetes
+                                  DNS subdomain.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                                type: string
+                              namespace:
+                                description: Namespace is the resource namespace,
+                                  a Kubernetes DNS label.
+                                maxLength: 63
+                                minLength: 1
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                type: string
+                            required:
+                            - name
+                            - namespace
+                            type: object
+                          providerGeneration:
+                            format: int64
+                            type: integer
+                          providerType:
+                            type: string
+                          providerUID:
+                            type: string
+                          targetModel:
+                            description: TargetModel is the provider-specific model
+                              or deployment identifier.
+                            type: string
+                          tls:
+                            description: |-
+                              TLS identifies the configured trust source. Native consumers must reject
+                              CAFilePath until their Proxy API can mount that file, and must validate
+                              trust Secret locality before using CredentialRef.
+                            properties:
+                              caFilePath:
+                                type: string
+                              credentialRef:
+                                description: NamespacedObjectReference identifies
+                                  a Gateway or HTTPRoute by its full identity.
+                                properties:
+                                  name:
+                                    description: Name is the resource name, a Kubernetes
+                                      DNS subdomain.
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                                    type: string
+                                  namespace:
+                                    description: Namespace is the resource namespace,
+                                      a Kubernetes DNS label.
+                                    maxLength: 63
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - name
+                                - namespace
+                                type: object
+                              credentialSecretResourceVersion:
+                                type: string
+                              credentialSecretUID:
+                                type: string
+                            type: object
+                          weight:
+                            description: |-
+                              Weight preserves the positive ExternalModel binding weight. It does not
+                              assert that a consuming Praxis static-selection mode supports unequal
+                              weights.
+                            format: int32
+                            type: integer
+                        required:
+                        - apiFormat
+                        - endpoint
+                        - path
+                        - port
+                        - provider
+                        - providerGeneration
+                        - providerType
+                        - providerUID
+                        - targetModel
+                        - weight
+                        type: object
+                      type: array
+                    revision:
+                      description: |-
+                        Revision is a sha256 digest of the immutable route facts and Secret
+                        resource identities in this entry.
+                      pattern: ^sha256:[0-9a-f]{64}$
+                      type: string
+                    sourceUID:
+                      minLength: 1
+                      type: string
+                  required:
+                  - modelName
+                  - name
+                  - namespace
+                  - observedGeneration
+                  - providers
+                  - revision
+                  - sourceUID
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true

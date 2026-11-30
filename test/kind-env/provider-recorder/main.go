@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -54,6 +56,18 @@ type recordedRequest struct {
 	AnthropicBlockTypes  []string `json:"anthropic_block_types,omitempty"`
 	AnthropicImageSource []string `json:"anthropic_image_source_types,omitempty"`
 	LegacyOptionsAbsent  bool     `json:"legacy_options_absent,omitempty"`
+}
+
+// recordedStreamOutcome is stored separately from request receipts so one
+// admitted provider request always contributes exactly one receipt.
+type recordedStreamOutcome struct {
+	At               string `json:"at"`
+	RequestID        string `json:"request_id,omitempty"`
+	Provider         string `json:"provider"`
+	Path             string `json:"path"`
+	Completed        bool   `json:"completed"`
+	UpstreamCanceled bool   `json:"upstream_canceled"`
+	LastEvent        string `json:"last_event,omitempty"`
 }
 
 type openAIResponse struct {
@@ -100,7 +114,9 @@ type openAIStreamItem struct {
 	FinishReason *string           `json:"finish_reason"`
 }
 
-const observationPath = "/var/run/provider-observations/requests.jsonl"
+var observationPath = "/var/run/provider-observations/requests.jsonl"
+var streamOutcomePath = "/var/run/provider-observations/stream-outcomes.jsonl"
+
 const externalModelResponseLimitBytes = 1 << 20
 const openAILargeResponseTerminal = "::OPENAI_RESPONSE_COMPLETE::"
 
@@ -148,6 +164,7 @@ func main() {
 	})
 	if config.recordObservations {
 		mux.HandleFunc("/__test/observations", handleObservations)
+		mux.HandleFunc("/__test/stream-outcomes", handleStreamOutcomes)
 	}
 	mux.HandleFunc("/v1/chat/completions", config.handleInference)
 	mux.HandleFunc("/v1/messages", config.handleInference)
@@ -230,6 +247,20 @@ func handleObservations(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func handleStreamOutcomes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	data, err := os.ReadFile(streamOutcomePath)
+	if err != nil && !os.IsNotExist(err) {
+		http.Error(w, "could not read sanitized stream outcomes", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	_, _ = w.Write(data)
+}
+
 func (config recorderConfig) handleInference(w http.ResponseWriter, r *http.Request) {
 	requestBytes, readErr := io.ReadAll(io.LimitReader(r.Body, (12<<20)+1))
 	if readErr != nil {
@@ -299,17 +330,22 @@ func (config recorderConfig) handleInference(w http.ResponseWriter, r *http.Requ
 		writeProofResponse(w, response{Provider: config.provider, TLS: r.TLS != nil, SNI: sniOK, Authority: authorityOK, Credential: credentialOK})
 		return
 	}
-	if config.responseMode == "provider-aware" {
-		config.writeProviderAwareResponse(w, r, requestBody)
-		return
+	var streamOutcome *recordedStreamOutcome
+	switch config.responseMode {
+	case "provider-aware":
+		streamOutcome = config.writeProviderAwareResponse(r.Context(), w, r, requestBody, requestID)
+	case "openai":
+		streamOutcome = config.writeOpenAIStreamForRequest(r.Context(), w, r, requestBody, requestID, config.streamEventDelay)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		writeProofResponse(w, response{Provider: config.provider, TLS: r.TLS != nil, SNI: sniOK, Authority: authorityOK, Credential: credentialOK})
 	}
-	if config.responseMode == "openai" {
-		writeOpenAIResponse(w, requestBody)
-		return
+	if streamOutcome != nil && config.recordObservations {
+		if err := appendStreamOutcome(*streamOutcome); err != nil {
+			log.Printf("failed to save sanitized stream outcome: %v", err)
+		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	writeProofResponse(w, response{Provider: config.provider, TLS: r.TLS != nil, SNI: sniOK, Authority: authorityOK, Credential: credentialOK})
 }
 
 func (config recorderConfig) validCredential(r *http.Request, requestBody map[string]any) bool {
@@ -332,16 +368,24 @@ func (config recorderConfig) validCredential(r *http.Request, requestBody map[st
 	return strings.HasPrefix(authorization, bearerPrefix) && constantTimeEqual(credential, expected)
 }
 
-func (config recorderConfig) writeProviderAwareResponse(w http.ResponseWriter, r *http.Request, requestBody map[string]any) {
+func (config recorderConfig) writeProviderAwareResponse(ctx context.Context, w http.ResponseWriter, r *http.Request, requestBody map[string]any, requestID string) *recordedStreamOutcome {
 	if hasMessageMarker(requestBody, "provider-error") {
 		writeProviderError(w)
-		return
+		return nil
 	}
 	if r.URL.Path == "/v1/messages" {
-		writeAnthropicResponse(w, requestBody, config.anthropicStreamDelay(requestBody))
-		return
+		delay := config.anthropicStreamDelay(requestBody)
+		if stream, _ := requestBody["stream"].(bool); stream {
+			return config.writeAnthropicStreamForRequest(ctx, w, r, requestBody, requestID, delay)
+		}
+		writeAnthropicResponse(ctx, w, requestBody, delay)
+		return nil
 	}
-	writeOpenAIResponse(w, requestBody)
+	delay := config.streamEventDelay
+	if overlayDelay := bedrockOverlayReloadDelay(requestBody); overlayDelay > 0 {
+		delay = overlayDelay
+	}
+	return config.writeOpenAIStreamForRequest(ctx, w, r, requestBody, requestID, delay)
 }
 
 func (config recorderConfig) anthropicStreamDelay(requestBody map[string]any) time.Duration {
@@ -421,9 +465,9 @@ func writeProviderError(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"synthetic provider limit"}}`)
 }
 
-func writeAnthropicResponse(w http.ResponseWriter, requestBody map[string]any, streamEventDelay time.Duration) {
+func writeAnthropicResponse(ctx context.Context, w http.ResponseWriter, requestBody map[string]any, streamEventDelay time.Duration) {
 	if stream, _ := requestBody["stream"].(bool); stream {
-		writeAnthropicStream(w, requestBody, streamEventDelay)
+		writeAnthropicStream(ctx, w, requestBody, streamEventDelay)
 		return
 	}
 	model, _ := requestBody["model"].(string)
@@ -521,7 +565,33 @@ func firstToolName(body map[string]any) string {
 	return name
 }
 
-func writeAnthropicStream(w http.ResponseWriter, requestBody map[string]any, streamEventDelay time.Duration) {
+func writeAnthropicStream(ctx context.Context, w http.ResponseWriter, requestBody map[string]any, streamEventDelay time.Duration) {
+	writeAnthropicStreamTracked(ctx, w, "/v1/messages", requestBody, streamEventDelay, "", "")
+}
+
+func (config recorderConfig) writeAnthropicStreamForRequest(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	requestBody map[string]any,
+	requestID string,
+	delay time.Duration,
+) *recordedStreamOutcome {
+	return writeAnthropicStreamTracked(ctx, w, r.URL.Path, requestBody, delay, config.providerLabel, requestID)
+}
+
+func writeAnthropicStreamTracked(
+	ctx context.Context,
+	w http.ResponseWriter,
+	path string,
+	requestBody map[string]any,
+	streamEventDelay time.Duration,
+	provider, requestID string,
+) *recordedStreamOutcome {
+	outcome := &recordedStreamOutcome{
+		At: time.Now().UTC().Format(time.RFC3339Nano), RequestID: requestID,
+		Provider: provider, Path: path,
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher, _ := w.(http.Flusher)
@@ -587,20 +657,35 @@ func writeAnthropicStream(w http.ResponseWriter, requestBody map[string]any, str
 		serverSentEvent{name: "message_stop", value: map[string]any{"type": "message_stop"}},
 	)
 	for index, event := range events {
+		if ctx.Err() != nil {
+			outcome.UpstreamCanceled = true
+			return outcome
+		}
 		data, err := json.Marshal(event.value)
 		if err != nil {
-			return
+			return outcome
 		}
 		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, data); err != nil {
-			return
+			outcome.UpstreamCanceled = ctx.Err() != nil
+			return outcome
 		}
+		outcome.LastEvent = event.name
 		if flusher != nil {
 			flusher.Flush()
 		}
 		if streamEventDelay > 0 && index < len(events)-1 {
-			time.Sleep(streamEventDelay)
+			timer := time.NewTimer(streamEventDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				outcome.UpstreamCanceled = true
+				return outcome
+			case <-timer.C:
+			}
 		}
 	}
+	outcome.Completed = outcome.LastEvent == "message_stop"
+	return outcome
 }
 
 func observe(r *http.Request, provider string, body map[string]any, requestID string, credentialOK, sniOK, authorityOK bool) recordedRequest {
@@ -834,7 +919,7 @@ func safeRoutingRequestID(value string) string {
 }
 
 func appendObservation(observation recordedRequest) error {
-	if err := os.MkdirAll("/var/run/provider-observations", 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(observationPath), 0o700); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(observationPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -848,50 +933,39 @@ func appendObservation(observation recordedRequest) error {
 	return nil
 }
 
+func appendStreamOutcome(outcome recordedStreamOutcome) error {
+	if err := os.MkdirAll(filepath.Dir(streamOutcomePath), 0o700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(streamOutcomePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := json.NewEncoder(file).Encode(outcome); err != nil {
+		return err
+	}
+	return nil
+}
+
 func writeProofResponse(w http.ResponseWriter, value response) {
 	if err := json.NewEncoder(w).Encode(value); err != nil {
 		log.Printf("failed to encode proof response: %v", err)
 	}
 }
 
-func writeOpenAIResponse(w http.ResponseWriter, requestBody map[string]any) {
+func writeOpenAIResponse(ctx context.Context, w http.ResponseWriter, requestBody map[string]any) {
 	model, _ := requestBody["model"].(string)
 	if model == "" {
 		model = "test-model"
 	}
 	stream, _ := requestBody["stream"].(bool)
 	if stream {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		flusher, _ := w.(http.Flusher)
 		streamEventDelay, _ := time.ParseDuration(os.Getenv("STREAM_EVENT_DELAY"))
 		if overlayDelay := bedrockOverlayReloadDelay(requestBody); overlayDelay > 0 {
 			streamEventDelay = overlayDelay
 		}
-		stop := "stop"
-		events := []openAIStreamEvent{
-			{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
-				Choices: []openAIStreamItem{{Index: 0, Delta: openAIStreamDelta{Role: "assistant"}}}},
-			{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
-				Choices: []openAIStreamItem{{Index: 0, Delta: openAIStreamDelta{Content: "translated stream reply"}}}},
-			{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
-				Choices: []openAIStreamItem{{Index: 0, FinishReason: &stop}}},
-		}
-		for index, event := range events {
-			encoded, err := json.Marshal(event)
-			if err != nil {
-				log.Printf("failed to encode OpenAI stream event: %v", err)
-				return
-			}
-			_, _ = io.WriteString(w, "data: "+string(encoded)+"\n\n")
-			if flusher != nil {
-				flusher.Flush()
-			}
-			if streamEventDelay > 0 && index < len(events)-1 {
-				time.Sleep(streamEventDelay)
-			}
-		}
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		writeOpenAIStreamTracked(ctx, w, "/v1/chat/completions", requestBody, streamEventDelay, "", "")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -912,4 +986,89 @@ func writeOpenAIResponse(w http.ResponseWriter, requestBody map[string]any) {
 	if err := json.NewEncoder(w).Encode(value); err != nil {
 		log.Printf("failed to encode OpenAI response: %v", err)
 	}
+}
+
+func (config recorderConfig) writeOpenAIStreamForRequest(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	requestBody map[string]any,
+	requestID string,
+	delay time.Duration,
+) *recordedStreamOutcome {
+	if stream, _ := requestBody["stream"].(bool); !stream {
+		writeOpenAIResponse(ctx, w, requestBody)
+		return nil
+	}
+	return writeOpenAIStreamTracked(ctx, w, r.URL.Path, requestBody, delay, config.providerLabel, requestID)
+}
+
+func writeOpenAIStreamTracked(
+	ctx context.Context,
+	w http.ResponseWriter,
+	path string,
+	requestBody map[string]any,
+	streamEventDelay time.Duration,
+	provider, requestID string,
+) *recordedStreamOutcome {
+	outcome := &recordedStreamOutcome{
+		At: time.Now().UTC().Format(time.RFC3339Nano), RequestID: requestID,
+		Provider: provider, Path: path,
+	}
+	model, _ := requestBody["model"].(string)
+	if model == "" {
+		model = "test-model"
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	flusher, _ := w.(http.Flusher)
+	stop := "stop"
+	events := []openAIStreamEvent{
+		{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
+			Choices: []openAIStreamItem{{Index: 0, Delta: openAIStreamDelta{Role: "assistant"}}}},
+		{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
+			Choices: []openAIStreamItem{{Index: 0, Delta: openAIStreamDelta{Content: "translated stream reply"}}}},
+		{ID: "chatcmpl-kind", Object: "chat.completion.chunk", Model: model,
+			Choices: []openAIStreamItem{{Index: 0, FinishReason: &stop}}},
+	}
+	for index, event := range events {
+		if ctx.Err() != nil {
+			outcome.UpstreamCanceled = true
+			return outcome
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			log.Printf("failed to encode OpenAI stream event: %v", err)
+			return outcome
+		}
+		if _, err := io.WriteString(w, "data: "+string(encoded)+"\n\n"); err != nil {
+			outcome.UpstreamCanceled = ctx.Err() != nil
+			return outcome
+		}
+		outcome.LastEvent = fmt.Sprintf("chunk_%d", index+1)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if streamEventDelay > 0 && index < len(events)-1 {
+			timer := time.NewTimer(streamEventDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				outcome.UpstreamCanceled = true
+				return outcome
+			case <-timer.C:
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		outcome.UpstreamCanceled = true
+		return outcome
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
+		outcome.UpstreamCanceled = ctx.Err() != nil
+		return outcome
+	}
+	outcome.Completed = true
+	outcome.LastEvent = "DONE"
+	return outcome
 }

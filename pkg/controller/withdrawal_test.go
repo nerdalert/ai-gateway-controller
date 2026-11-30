@@ -1132,6 +1132,169 @@ func TestProviderDeletionWaitsForTenantOwnedWithdrawalRoute(t *testing.T) {
 	}
 }
 
+func TestNativeProviderDeletionWaitsForExternalModelReferenceWithoutLegacyRoute(t *testing.T) {
+	ctx := context.Background()
+	r, model := reconcilerFixture(t)
+	config := tenant.NewMaasTenantConfig()
+	if err := r.Get(ctx, client.ObjectKey{Namespace: model.Namespace, Name: tenant.MaasTenantConfigInstanceName}, config); err != nil {
+		t.Fatalf("get tenant config: %v", err)
+	}
+	if err := unstructured.SetNestedField(config.Object, true, "spec", "nativePraxis"); err != nil {
+		t.Fatalf("enable native Praxis for fixture: %v", err)
+	}
+	if err := r.Update(ctx, config); err != nil {
+		t.Fatalf("update tenant config: %v", err)
+	}
+
+	providerKey := client.ObjectKey{Namespace: model.Namespace, Name: "provider"}
+	if _, err := r.ReconcileProvider(ctx, reconcile.Request{NamespacedName: providerKey}); err != nil {
+		t.Fatalf("reconcile provider before deletion: %v", err)
+	}
+	if _, err := getUnstructured(r, httpRouteGVK, model.Namespace, modelRouteName(model.Name)); !apierrors.IsNotFound(err) {
+		t.Fatalf("unexpected legacy HTTPRoute before deletion: %v", err)
+	}
+
+	var provider v1alpha1.ExternalProvider
+	if err := r.Get(ctx, providerKey, &provider); err != nil {
+		t.Fatalf("get provider before deletion: %v", err)
+	}
+	if err := r.Delete(ctx, &provider); err != nil {
+		t.Fatalf("delete provider: %v", err)
+	}
+	result, err := r.ReconcileProvider(ctx, reconcile.Request{NamespacedName: providerKey})
+	if err != nil {
+		t.Fatalf("reconcile deleting provider: %v", err)
+	}
+	if result.RequeueAfter != withdrawalRequeueInterval {
+		t.Fatalf("provider deletion requeue = %s, want %s", result.RequeueAfter, withdrawalRequeueInterval)
+	}
+	if err := r.Get(ctx, providerKey, &provider); err != nil {
+		t.Fatalf("provider was removed while a native ExternalModel still references it: %v", err)
+	}
+	condition := apiMeta.FindStatusCondition(provider.Status.Conditions, conditionReady)
+	if provider.Status.Phase != providerPhasePending || condition == nil || condition.Reason != reasonProviderInUse ||
+		!strings.Contains(condition.Message, model.Namespace+"/"+model.Name) {
+		t.Fatalf("deleting provider status = %#v, want ProviderInUse for %s/%s", provider.Status, model.Namespace, model.Name)
+	}
+}
+
+func TestNativeProviderDeletionWaitsForExactModelServingAcknowledgement(t *testing.T) {
+	ctx := context.Background()
+	r, model := reconcilerFixture(t)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(model), model); err != nil {
+		t.Fatalf("get fixture ExternalModel: %v", err)
+	}
+	model.Generation = 2
+	if err := r.Update(ctx, model); err != nil {
+		t.Fatalf("set ExternalModel generation: %v", err)
+	}
+	var config unstructured.Unstructured
+	config.SetGroupVersionKind(tenant.MaasTenantConfigGVK)
+	if err := r.Get(ctx, client.ObjectKey{Namespace: model.Namespace, Name: tenant.MaasTenantConfigInstanceName}, &config); err != nil {
+		t.Fatalf("get tenant config: %v", err)
+	}
+	if err := unstructured.SetNestedField(config.Object, true, "spec", "nativePraxis"); err != nil {
+		t.Fatalf("enable native Praxis: %v", err)
+	}
+	if err := r.Update(ctx, &config); err != nil {
+		t.Fatalf("update tenant config: %v", err)
+	}
+
+	providerKey := client.ObjectKey{Namespace: model.Namespace, Name: "provider"}
+	var provider v1alpha1.ExternalProvider
+	if err := r.Get(ctx, providerKey, &provider); err != nil {
+		t.Fatalf("get fixture provider: %v", err)
+	}
+	provider.Generation = 1
+	if err := r.Update(ctx, &provider); err != nil {
+		t.Fatalf("set provider generation: %v", err)
+	}
+	if _, err := r.ReconcileProvider(ctx, reconcile.Request{NamespacedName: providerKey}); err != nil {
+		t.Fatalf("reconcile provider transport: %v", err)
+	}
+	if err := r.Get(ctx, providerKey, &provider); err != nil {
+		t.Fatalf("get provider: %v", err)
+	}
+	if provider.Status.ObservedGeneration != provider.Generation {
+		t.Fatalf("provider observedGeneration = %d, want %d", provider.Status.ObservedGeneration, provider.Generation)
+	}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: model.Namespace, Name: "provider-provider"}, &corev1.Service{}); err != nil {
+		t.Fatalf("provider transport was not created before withdrawal: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}); err != nil {
+		t.Fatalf("publish initial native provider route: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(model), model); err != nil {
+		t.Fatalf("get resolved native ExternalModel: %v", err)
+	}
+	if len(model.Status.ResolvedRouting) != 1 || len(model.Status.ResolvedRouting[0].Providers) != 1 ||
+		model.Status.ResolvedRouting[0].Providers[0].Provider.Name != provider.Name {
+		t.Fatalf("initial native route status = %#v, want provider %s", model.Status.ResolvedRouting, provider.Name)
+	}
+
+	model.Spec.ExternalProviderRefs = nil
+	model.Generation++
+	if err := r.Update(ctx, model); err != nil {
+		t.Fatalf("remove provider reference: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}); err != nil {
+		t.Fatalf("publish native route withdrawal: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(model), model); err != nil {
+		t.Fatalf("get withdrawn ExternalModel: %v", err)
+	}
+	if len(model.Status.ResolvedRouting) != 1 || len(model.Status.ResolvedRouting[0].Providers) != 0 || model.Status.ResolvedRouting[0].Revision == "" {
+		t.Fatalf("withdrawn native route status = %#v, want a revisioned empty provider snapshot", model.Status.ResolvedRouting)
+	}
+	if len(model.Status.PendingProviderWithdrawals) != 1 {
+		t.Fatalf("pending provider withdrawals = %#v, want exactly the removed provider", model.Status.PendingProviderWithdrawals)
+	}
+
+	ref := nativeServingAckModelRef("model-ref", model.Name, testNativeRoutingRevision, "stale-resource-version")
+	ref.SetNamespace(model.Namespace)
+	if err := r.Create(ctx, ref); err != nil {
+		t.Fatalf("create stale MaaSModelRef acknowledgement: %v", err)
+	}
+	if err := r.Delete(ctx, &provider); err != nil {
+		t.Fatalf("delete provider: %v", err)
+	}
+	result, err := r.ReconcileProvider(ctx, reconcile.Request{NamespacedName: providerKey})
+	if err != nil {
+		t.Fatalf("reconcile provider before exact acknowledgement: %v", err)
+	}
+	if result.RequeueAfter != withdrawalRequeueInterval {
+		t.Fatalf("provider deletion requeue = %s, want %s", result.RequeueAfter, withdrawalRequeueInterval)
+	}
+	if err := r.Get(ctx, providerKey, &provider); err != nil {
+		t.Fatalf("provider was removed before exact serving acknowledgement: %v", err)
+	}
+	if inUse, err := r.providerTransportStillInUse(ctx, provider.Namespace, provider.Name); err != nil || !inUse {
+		t.Fatalf("provider transport use with stale acknowledgement = (%v, %v), want (true, nil)", inUse, err)
+	}
+
+	if err := unstructured.SetNestedField(ref.Object, model.Status.ResolvedRouting[0].Revision, "status", "servedExternalModelRoutingRevision"); err != nil {
+		t.Fatalf("set exact routing revision acknowledgement: %v", err)
+	}
+	if err := unstructured.SetNestedField(ref.Object, model.ResourceVersion, "status", "servedExternalModelRoutingResourceVersion"); err != nil {
+		t.Fatalf("set exact resourceVersion acknowledgement: %v", err)
+	}
+	if err := r.Update(ctx, ref); err != nil {
+		t.Fatalf("write exact MaaS serving acknowledgement: %v", err)
+	}
+	if inUse, err := r.providerTransportStillInUse(ctx, provider.Namespace, provider.Name); err != nil || inUse {
+		t.Fatalf("provider transport use after exact acknowledgement = (%v, %v), want (false, nil)", inUse, err)
+	}
+	if _, err := r.ReconcileProvider(ctx, reconcile.Request{NamespacedName: providerKey}); err != nil {
+		t.Fatalf("reconcile provider after exact acknowledgement: %v", err)
+	}
+	if err := r.Get(ctx, providerKey, &provider); !apierrors.IsNotFound(err) {
+		t.Fatalf("provider after acknowledged deletion = %v, want NotFound", err)
+	}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: model.Namespace, Name: "provider-provider"}, &corev1.Service{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("provider transport after acknowledged deletion = %v, want NotFound", err)
+	}
+}
+
 func createWithdrawalProvider(t *testing.T, r *Reconciler, namespace, name string) *v1alpha1.ExternalProvider {
 	t.Helper()
 	r.KnownClusters = append(r.KnownClusters, providerServicePrefix+name)

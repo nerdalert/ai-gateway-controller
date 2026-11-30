@@ -447,6 +447,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.reconcileDelete(ctx, log, mtc, tenantID)
 	}
 
+	nativePraxis, err := nativePraxisEnabled(mtc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if nativePraxis {
+		// Native Praxis owns inference routing directly. This controller owns
+		// only the legacy ExtProc stack, so a new native tenant must not install
+		// it. If this tenant previously opted into ExtProc, retain its resources
+		// and cleanup finalizer until a coordinated serving cutover can remove
+		// them safely.
+		if controllerutil.ContainsFinalizer(mtc, PraxisCleanupFinalizer) {
+			log.Info("native Praxis is selected; retaining existing praxis-extproc resources until a coordinated cutover")
+		} else {
+			log.Info("native Praxis is selected; skipping legacy praxis-extproc provisioning")
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if !UsesPraxis(mtc) {
 		return r.reconcileNotPraxis(ctx, log, mtc, tenantID)
 	}

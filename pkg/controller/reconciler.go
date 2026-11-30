@@ -46,6 +46,7 @@ import (
 const (
 	conditionReady                = "Ready"
 	conditionOverlayDistributed   = "OverlayDistributed"
+	conditionNativeRouting        = "NativeRoutingResolved"
 	reasonReconciled              = "Reconciled"
 	reasonValidated               = "Validated"
 	reasonReconcileFailed         = "ReconcileFailed"
@@ -604,7 +605,7 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 	want := modelTenantContext{
 		aitenantUID: live.aitenant.GetUID(), mtcUID: live.mtc.GetUID(),
 		gatewayName: gatewayName, gatewayNamespace: gatewayNamespace,
-		apiTranslationEnabled: live.apiTranslationEnabled,
+		apiTranslationEnabled: live.apiTranslationEnabled, nativePraxis: live.nativePraxis,
 	}
 
 	if validationErr == nil {
@@ -800,14 +801,14 @@ func (r *Reconciler) reconcileModel(ctx context.Context, req reconcile.Request, 
 	if err := r.clearGatewayStatus(ctx, model); err != nil {
 		return reconcile.Result{}, err
 	}
-	return r.reconcileHomeModel(ctx, req, model, func(ready bool, reason, message string, env *envelope.Envelope) error {
-		return r.updateModelStatus(ctx, model, ready, reason, message, env)
+	return r.reconcileHomeModel(ctx, req, model, func(ready bool, reason, message string, env *envelope.Envelope, routing *v1alpha1.ExternalModelResolvedRoutingStatus) error {
+		return r.updateModelStatus(ctx, model, ready, reason, message, env, routing)
 	})
 }
 
 // modelStatusReporter receives the home path's model status. Models with
 // gatewayRefs aggregate it with their other attachments into one write.
-type modelStatusReporter func(ready bool, reason, message string, env *envelope.Envelope) error
+type modelStatusReporter func(ready bool, reason, message string, env *envelope.Envelope, routing *v1alpha1.ExternalModelResolvedRoutingStatus) error
 
 type homeModelPublication struct {
 	result            publisher.Result
@@ -823,9 +824,20 @@ type homeModelPublication struct {
 	servingMessage    string
 	attached          []attachedModel
 	state             map[string]attachedModel
+	routing           *v1alpha1.ExternalModelResolvedRoutingStatus
 	remaining         time.Duration
 	withdrawalPending bool
 	report            modelStatusReporter
+}
+
+type homeModelResolution struct {
+	set          *resolver.ResolvedRouteSet
+	modelPtrs    []*v1alpha1.ExternalModel
+	owners       map[string]*v1alpha1.ExternalModel
+	denied       map[string]string
+	unserved     map[string]string
+	revokedModel map[string]bool
+	err          error
 }
 
 // reconcileHomeModel serves the model through its own tenant: the tenant
@@ -840,44 +852,18 @@ func (r *Reconciler) reconcileHomeModel(ctx context.Context, req reconcile.Reque
 	if !proceed {
 		return reconcile.Result{}, nil
 	}
+	resolution, err := r.resolveHomeModelRoutes(ctx, req, modelTenant)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	set := resolution.set
+	if resolution.err != nil {
+		return r.handleHomeRouteResolutionError(ctx, req.Namespace, modelTenant, set, model.Name, string(model.UID), resolution.err, report)
+	}
+	modelOwners := resolution.owners
+	denied := resolution.denied
 	gatewayName, gatewayNamespace := modelTenant.gatewayName, modelTenant.gatewayNamespace
-	var models v1alpha1.ExternalModelList
-	if err := r.List(ctx, &models, client.InNamespace(req.Namespace)); err != nil {
-		return reconcile.Result{}, err
-	}
-	sortModelsByName(models.Items)
-	providerPtrs, err := r.providerInputs(ctx, req.Namespace)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-
-	modelPtrs, modelOwners := homeModelInputs(models.Items, gatewayName, gatewayNamespace)
-	foreign, unready, err := r.foreignProviders(ctx, req.Namespace, gatewayNamespace, modelPtrs)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	set, err := resolver.ResolveWithAPITranslation(modelPtrs, append(providerPtrs, foreign...), modelTenant.apiTranslationEnabled)
-	set, unserved, err := skipUnreadyCredentials(set, err, unready)
-	denied := deniedReferences(set)
-	if errors.Is(err, resolver.ErrNoRoutes) {
-		// A served reference that is no longer permitted must stop serving,
-		// so its last serving state is not retained.
-		if revoked, servesErr := r.servesDeniedReference(ctx, req.Namespace, modelPtrs, foreign); servesErr != nil {
-			return reconcile.Result{}, servesErr
-		} else if revoked {
-			err = nil
-		}
-		// An explicit all-zero weight update is an administrative withdrawal,
-		// not a provider-readiness failure. Let the no-route cleanup below
-		// remove the previous selection instead of preserving it as LKG.
-		if errors.Is(err, resolver.ErrNoRoutes) && allRoutesExplicitlyWeightDisabled(set) {
-			err = nil
-		}
-	}
-	if err != nil {
-		return r.handleHomeRouteResolutionError(ctx, req.Namespace, modelTenant, set, model.Name, string(model.UID), err, report)
-	}
-	set, rejection, err := r.validateModelRouteSet(ctx, set, modelOwners, model, report)
+	set, rejection, err := r.validateModelRouteSet(ctx, set, modelOwners, model, !modelTenant.nativePraxis, report)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -889,40 +875,120 @@ func (r *Reconciler) reconcileHomeModel(ctx context.Context, req reconcile.Reque
 	} else if !valid {
 		return reconcile.Result{Requeue: true}, nil
 	}
+	if modelTenant.nativePraxis {
+		return r.reconcileNativeHomeModel(ctx, req, model, modelTenant, set, resolution.revokedModel[req.Namespace+"/"+req.Name], report)
+	}
 	home := attachmentTenant{namespace: req.Namespace, tenantID: tenant.ID(modelTenant.aitenant.GetName()),
 		gateway:               v1alpha1.NamespacedObjectReference{Name: gatewayName, Namespace: gatewayNamespace},
-		apiTranslationEnabled: modelTenant.apiTranslationEnabled}
+		apiTranslationEnabled: modelTenant.apiTranslationEnabled, nativePraxis: modelTenant.nativePraxis}
 	if len(set.Routes()) == 0 {
-		// Attachments from other namespaces keep the tenant's overlay and
-		// route filter; without one the existing cleanup applies.
-		if served, err := r.keepTenantAttachments(ctx, home, string(model.UID)); err != nil {
-			return reconcile.Result{}, err
-		} else if !served {
-			if _, err := r.enableExternalModelRoutes(ctx, home, nil); err != nil {
-				return reconcile.Result{}, err
-			}
-			if err := r.deleteLegacyExternalModelRouteFilter(ctx, tenant.ID(modelTenant.aitenant.GetName())); err != nil {
-				return reconcile.Result{}, err
-			}
-			if cleanupErr := r.cleanupModelTransport(ctx, req.Namespace, nil); cleanupErr != nil {
-				return reconcile.Result{}, cleanupErr
-			}
-			if cleanupErr := r.cleanupOverlay(ctx, req.Namespace); cleanupErr != nil {
-				return reconcile.Result{}, cleanupErr
-			}
-		}
-		reason, message := reasonNoRoutes, "no ExternalModel provider references resolved to a Ready provider"
-		if denial := denied[req.String()]; denial != "" {
-			reason, message = reasonRefNotPermitted, denial
-		}
-		if rejection != nil {
-			reason, message = rejectionReason(rejection), rejection.Error()
-		}
-		if statusErr := report(false, reason, message, nil); statusErr != nil {
-			return reconcile.Result{}, statusErr
-		}
-		return reconcile.Result{}, resolver.ErrNoRoutes
+		return r.reconcileHomeModelWithoutRoutes(ctx, req, model, modelTenant, home, denied, rejection, report)
 	}
+	return r.publishHomeModelRoutes(ctx, req, model, modelTenant, home, resolution, set, rejection, report)
+}
+
+func (r *Reconciler) resolveHomeModelRoutes(ctx context.Context, req reconcile.Request, modelTenant modelTenantContext) (homeModelResolution, error) {
+	gatewayName, gatewayNamespace := modelTenant.gatewayName, modelTenant.gatewayNamespace
+	var models v1alpha1.ExternalModelList
+	if err := r.List(ctx, &models, client.InNamespace(req.Namespace)); err != nil {
+		return homeModelResolution{}, err
+	}
+	sortModelsByName(models.Items)
+	providerPtrs, err := r.providerInputs(ctx, req.Namespace)
+	if err != nil {
+		return homeModelResolution{}, err
+	}
+
+	modelPtrs, modelOwners := homeModelInputs(models.Items, gatewayName, gatewayNamespace)
+	foreign, unready, err := r.foreignProviders(ctx, req.Namespace, gatewayNamespace, modelPtrs)
+	if err != nil {
+		return homeModelResolution{}, err
+	}
+	set, err := resolver.ResolveWithAPITranslation(modelPtrs, append(providerPtrs, foreign...), modelTenant.apiTranslationEnabled)
+	set, unserved, err := skipUnreadyCredentials(set, err, unready)
+	denied := deniedReferences(set)
+	revokedModels := map[string]bool{}
+	if modelTenant.nativePraxis {
+		gateway := v1alpha1.NamespacedObjectReference{Name: gatewayName, Namespace: gatewayNamespace}
+		for _, model := range modelPtrs {
+			if nativeModelHasResolvedDeniedReference(model, set, gateway) {
+				revokedModels[model.Namespace+"/"+model.Name] = true
+			}
+		}
+	}
+	if errors.Is(err, resolver.ErrNoRoutes) {
+		// A served reference that is no longer permitted must stop serving,
+		// so its last serving state is not retained.
+		if revoked, servesErr := r.servesDeniedReference(ctx, req.Namespace, modelPtrs, foreign); servesErr != nil {
+			return homeModelResolution{}, servesErr
+		} else if revoked {
+			err = nil
+		}
+		// An explicit all-zero weight update is an administrative withdrawal,
+		// not a provider-readiness failure. Let the no-route cleanup below
+		// remove the previous selection instead of preserving it as LKG.
+		if errors.Is(err, resolver.ErrNoRoutes) && allRoutesExplicitlyWeightDisabled(set) {
+			err = nil
+		}
+		// A native tenant may intentionally remove every provider reference
+		// from its ExternalModels. Treat that as an explicit empty snapshot,
+		// while unready, missing, and invalid references continue to preserve
+		// the last-known serving configuration.
+		if errors.Is(err, resolver.ErrNoRoutes) && modelTenant.nativePraxis && allNativeModelsExplicitlyWithdrawn(set, modelPtrs) {
+			err = nil
+		}
+		// A native tenant has no AIGC-owned routing overlay to inspect after the
+		// initial MaaS publication. Its current-generation ExternalModel status
+		// is the prior resolved identity for a ReferenceGrant revocation. Publish
+		// an empty revision for that exact model so MaaS can remove the denied
+		// provider from its Proxy instead of keeping its last serving snapshot.
+		if errors.Is(err, resolver.ErrNoRoutes) && revokedModels[req.Namespace+"/"+req.Name] {
+			err = nil
+		}
+	}
+	return homeModelResolution{set: set, modelPtrs: modelPtrs, owners: modelOwners, denied: denied, unserved: unserved, revokedModel: revokedModels, err: err}, nil
+}
+
+func (r *Reconciler) reconcileHomeModelWithoutRoutes(ctx context.Context, req reconcile.Request, model *v1alpha1.ExternalModel,
+	modelTenant modelTenantContext, home attachmentTenant, denied map[string]string, rejection error, report modelStatusReporter,
+) (reconcile.Result, error) {
+	// Attachments from other namespaces keep the tenant's overlay and route
+	// filter; without one the existing cleanup applies.
+	if served, err := r.keepTenantAttachments(ctx, home, string(model.UID)); err != nil {
+		return reconcile.Result{}, err
+	} else if !served {
+		if _, err := r.enableExternalModelRoutes(ctx, home, nil); err != nil {
+			return reconcile.Result{}, err
+		}
+		if err := r.deleteLegacyExternalModelRouteFilter(ctx, tenant.ID(modelTenant.aitenant.GetName())); err != nil {
+			return reconcile.Result{}, err
+		}
+		if cleanupErr := r.cleanupModelTransport(ctx, req.Namespace, nil); cleanupErr != nil {
+			return reconcile.Result{}, cleanupErr
+		}
+		if cleanupErr := r.cleanupOverlay(ctx, req.Namespace); cleanupErr != nil {
+			return reconcile.Result{}, cleanupErr
+		}
+	}
+	reason, message := reasonNoRoutes, "no ExternalModel provider references resolved to a Ready provider"
+	if denial := denied[req.String()]; denial != "" {
+		reason, message = reasonRefNotPermitted, denial
+	}
+	if rejection != nil {
+		reason, message = rejectionReason(rejection), rejection.Error()
+	}
+	if statusErr := report(false, reason, message, nil, nil); statusErr != nil {
+		return reconcile.Result{}, statusErr
+	}
+	return reconcile.Result{}, resolver.ErrNoRoutes
+}
+
+func (r *Reconciler) publishHomeModelRoutes(ctx context.Context, req reconcile.Request, model *v1alpha1.ExternalModel,
+	modelTenant modelTenantContext, home attachmentTenant, resolution homeModelResolution, set *resolver.ResolvedRouteSet,
+	rejection error, report modelStatusReporter,
+) (reconcile.Result, error) {
+	modelPtrs, modelOwners, denied, unserved := resolution.modelPtrs, resolution.owners, resolution.denied, resolution.unserved
+	gatewayName, gatewayNamespace := modelTenant.gatewayName, modelTenant.gatewayNamespace
 	state := foreignState(req.Namespace, set)
 	attached, err := r.admittedAttachments(ctx, home, len(set.Routes()))
 	if err != nil {
@@ -937,7 +1003,15 @@ func (r *Reconciler) reconcileHomeModel(ctx context.Context, req reconcile.Reque
 		return reconcile.Result{}, err
 	}
 	if err := r.applyTransport(ctx, transportRoutes, req.Namespace, tenant.ID(modelTenant.aitenant.GetName()), gatewayName, gatewayNamespace, modelOwners, attached, state, modelTenant.apiTranslationEnabled); err != nil {
-		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil); statusErr != nil {
+		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil, nil); statusErr != nil {
+			return reconcile.Result{}, statusErr
+		}
+		return reconcile.Result{}, err
+	}
+	resolvedRouting, err := r.resolvedHomeModelRouting(ctx, model, home, set, state)
+	if err != nil {
+		message := "native routing facts are not current: " + err.Error()
+		if statusErr := report(false, reasonReconcileFailed, message, nil, nil); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		return reconcile.Result{}, err
@@ -946,14 +1020,14 @@ func (r *Reconciler) reconcileHomeModel(ctx context.Context, req reconcile.Reque
 		return reconcile.Result{}, err
 	}
 	if err := r.cleanupModelTransport(ctx, req.Namespace, transportRoutes); err != nil {
-		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil); statusErr != nil {
+		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil, nil); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		return reconcile.Result{}, err
 	}
 	result, err := r.publishTenantOverlay(ctx, req.Namespace, gatewayName, set, attached, nil, string(model.UID), modelTenant.apiTranslationEnabled)
 	if err != nil {
-		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil); statusErr != nil {
+		if statusErr := report(false, reasonReconcileFailed, err.Error(), nil, nil); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		return reconcile.Result{}, err
@@ -984,7 +1058,7 @@ func (r *Reconciler) reconcileHomeModel(ctx context.Context, req reconcile.Reque
 		weightDisabled: explicitlyWeightDisabledModels(set)[req.String()],
 		unroutedReason: unroutedReason, unroutedMessage: unroutedMessage,
 		servingReason: servingReason, servingMessage: servingMessage,
-		attached: attached, state: state,
+		attached: attached, state: state, routing: resolvedRouting,
 		remaining: remaining, withdrawalPending: withdrawalPending, report: report,
 	})
 }
@@ -1008,31 +1082,59 @@ func homeModelInputs(models []v1alpha1.ExternalModel, gatewayName, gatewayNamesp
 	return modelPtrs, modelOwners
 }
 
+func resolvedRoutesFor(set *resolver.ResolvedRouteSet, modelRef string) []resolver.Route {
+	if set == nil {
+		return nil
+	}
+	if i := slices.IndexFunc(set.Models, func(model resolver.ModelRoutes) bool { return model.ModelRef == modelRef }); i >= 0 {
+		return slices.Clone(set.Models[i].Routes)
+	}
+	return nil
+}
+
+func (r *Reconciler) resolvedHomeModelRouting(
+	ctx context.Context,
+	model *v1alpha1.ExternalModel,
+	home attachmentTenant,
+	set *resolver.ResolvedRouteSet,
+	state map[string]attachedModel,
+) (*v1alpha1.ExternalModelResolvedRoutingStatus, error) {
+	routes := resolvedRoutesFor(set, model.Namespace+"/"+model.Name)
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	var copies []credentialCopy
+	if modelState, ok := state[model.Name]; ok {
+		copies = modelState.copies
+	}
+	return r.resolvedRoutingStatus(ctx, model, home.gateway, home.namespace, routes, copies)
+}
+
 func (r *Reconciler) finishHomeModelPublication(ctx context.Context, publication homeModelPublication) (reconcile.Result, error) {
 	var statusErr error
 	var waiting time.Duration
 	switch {
 	case publication.rejection != nil:
-		statusErr = publication.report(false, rejectionReason(publication.rejection), publication.rejection.Error(), nil)
+		statusErr = publication.report(false, rejectionReason(publication.rejection), publication.rejection.Error(), nil, nil)
 	case publication.weightDisabled:
-		statusErr = publication.report(false, reasonNoRoutes, "all ExternalModel provider references are explicitly disabled by weight", nil)
+		statusErr = publication.report(false, reasonNoRoutes, "all ExternalModel provider references are explicitly disabled by weight", nil, nil)
 	case publication.denied != "":
-		statusErr = publication.report(false, reasonRefNotPermitted, publication.denied, nil)
+		statusErr = publication.report(false, reasonRefNotPermitted, publication.denied, nil, nil)
 	case publication.unserved != "":
-		statusErr = publication.report(false, reasonProviderNotReady, publication.unserved, nil)
+		statusErr = publication.report(false, reasonProviderNotReady, publication.unserved, nil, nil)
 	case publication.unroutedReason != "":
-		statusErr = publication.report(false, publication.unroutedReason, publication.unroutedMessage, nil)
+		statusErr = publication.report(false, publication.unroutedReason, publication.unroutedMessage, nil, nil)
 	case publication.servingReason != "":
 		// The overlay is published, but the model serves only once the
 		// Gateway accepts its route and the tenant's ExtProc is available; a
 		// model waiting for them is rechecked.
-		statusErr = publication.report(false, publication.servingReason, publication.servingMessage, nil)
+		statusErr = publication.report(false, publication.servingReason, publication.servingMessage, nil, publication.routing)
 		if waitingReason(publication.servingReason) {
 			waiting = attachmentRequeueInterval
 		}
 	default:
 		message := fmt.Sprintf("distributed routing overlay digest %s generation %d", publication.result.Envelope.Revision.Value, publication.result.Envelope.Provenance.SourceGeneration)
-		statusErr = publication.report(true, reasonReconciled, message, &publication.result.Envelope)
+		statusErr = publication.report(true, reasonReconciled, message, &publication.result.Envelope, publication.routing)
 	}
 	if publication.remaining > 0 {
 		if statusErr != nil {
@@ -1094,7 +1196,7 @@ func (r *Reconciler) handleHomeRouteResolutionError(
 			}
 			// Report the policy failure before cleanup so a cleanup error cannot
 			// leave a previously Ready model status in place.
-			if err := report(false, reason, message, nil); err != nil {
+			if err := report(false, reason, message, nil, nil); err != nil {
 				return reconcile.Result{}, err
 			}
 			home := attachmentTenant{namespace: namespace, tenantID: tenant.ID(modelTenant.aitenant.GetName()),
@@ -1106,7 +1208,7 @@ func (r *Reconciler) handleHomeRouteResolutionError(
 			return reconcile.Result{}, routeErr
 		}
 	}
-	if err := report(false, reason, message, nil); err != nil {
+	if err := report(false, reason, message, nil, nil); err != nil {
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, routeErr
@@ -1147,6 +1249,7 @@ type modelTenantContext struct {
 	gatewayName           string
 	gatewayNamespace      string
 	apiTranslationEnabled bool
+	nativePraxis          bool
 }
 
 // prepareModelTenant resolves the MaasTenantConfig selector and the owning
@@ -1186,7 +1289,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 			}
 			return modelTenantContext{}, false, nil
 		}
-		if err := report(false, reasonTenantNotReady, "MaasTenantConfig/default-tenant is missing; retaining serving state and waiting for the owner to resolve", nil); err != nil {
+		if err := report(false, reasonTenantNotReady, "MaasTenantConfig/default-tenant is missing; retaining serving state and waiting for the owner to resolve", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
@@ -1199,7 +1302,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 		}
 		return modelTenantContext{}, false, nil
 	}
-	if live.status == "" && len(model.Spec.GatewayRefs) == 0 {
+	if live.status == "" && !live.nativePraxis && len(model.Spec.GatewayRefs) == 0 {
 		// Praxis is selected but the handoff has not started (see
 		// tenant.LegacyServes): IPP still serves the model and reports its
 		// status. A Pending status here would compete with IPP's, and MaaS
@@ -1207,7 +1310,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 		return modelTenantContext{}, false, nil
 	}
 	if live.aitenant == nil {
-		if err := report(false, reasonTenantNotReady, "owning AITenant is not yet resolvable for MaasTenantConfig", nil); err != nil {
+		if err := report(false, reasonTenantNotReady, "owning AITenant is not yet resolvable for MaasTenantConfig", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
@@ -1217,13 +1320,13 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 	// write later, but only as a requeue with a misleading status. Serving
 	// state is retained, as when the MaasTenantConfig is missing.
 	if !live.mtc.GetDeletionTimestamp().IsZero() || !live.aitenant.GetDeletionTimestamp().IsZero() {
-		if err := report(false, reasonTenantNotReady, "MaasTenantConfig or its owning AITenant is being deleted; retaining serving state", nil); err != nil {
+		if err := report(false, reasonTenantNotReady, "MaasTenantConfig or its owning AITenant is being deleted; retaining serving state", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
 	}
-	if live.status != tenant.PayloadProcessingStatusSteady {
-		if err := report(false, reasonTenantNotReady, "MaasTenantConfig selects Praxis but payload-processing-status is not steady", nil); err != nil {
+	if !nativePraxisRoutingReady(live) {
+		if err := report(false, reasonTenantNotReady, "MaasTenantConfig selects Praxis but payload-processing-status is not steady", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
@@ -1231,7 +1334,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 	ait := live.aitenant
 	gatewayName, gatewayNamespace, gatewayReady := tenant.GatewayRef(ait)
 	if !gatewayReady {
-		if err := report(false, reasonTenantNotReady, "AITenant Gateway reference is not ready", nil); err != nil {
+		if err := report(false, reasonTenantNotReady, "AITenant Gateway reference is not ready", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
@@ -1241,7 +1344,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 	// still publishes the contested ref. Pending with a current stamp is enough
 	// so ExternalModel publish does not wait on Active↔MTC Ready.
 	if !tenant.DeployReady(ait) {
-		if err := report(false, reasonTenantNotReady, "AITenant is not ready for ExternalModel publish (Failed or status not current for this generation)", nil); err != nil {
+		if err := report(false, reasonTenantNotReady, "AITenant is not ready for ExternalModel publish (Failed or status not current for this generation)", nil, nil); err != nil {
 			return modelTenantContext{}, false, err
 		}
 		return modelTenantContext{}, false, nil
@@ -1254,7 +1357,7 @@ func (r *Reconciler) prepareModelTenant(ctx context.Context, model *v1alpha1.Ext
 	return modelTenantContext{
 		aitenant: ait, aitenantUID: ait.GetUID(), mtcUID: live.mtc.GetUID(),
 		gatewayName: gatewayName, gatewayNamespace: gatewayNamespace,
-		apiTranslationEnabled: live.apiTranslationEnabled,
+		apiTranslationEnabled: live.apiTranslationEnabled, nativePraxis: live.nativePraxis,
 	}, true, nil
 }
 
@@ -1305,6 +1408,9 @@ func (r *Reconciler) reconcileDeletingModel(ctx context.Context, model *v1alpha1
 	if !live.missingConfig && !live.selected && live.mtc != nil && live.mtc.GetDeletionTimestamp().IsZero() {
 		return r.cleanupUnselectedModel(ctx, model)
 	}
+	if live.nativePraxis {
+		return r.reconcileDeletingNativeModel(ctx, model, live)
+	}
 	if live.missingConfig || live.mtc == nil || live.aitenant == nil ||
 		!live.mtc.GetDeletionTimestamp().IsZero() || !live.aitenant.GetDeletionTimestamp().IsZero() ||
 		live.status != tenant.PayloadProcessingStatusSteady {
@@ -1314,6 +1420,73 @@ func (r *Reconciler) reconcileDeletingModel(ctx context.Context, model *v1alpha1
 		return r.reconcileDeletedModelWithoutOwner(ctx, model)
 	}
 	return r.reconcileDeletedModel(ctx, model, live.aitenant)
+}
+
+// reconcileDeletingNativeModel publishes an empty provider snapshot and waits
+// for MaaS to acknowledge the exact source revision and resourceVersion after
+// its Proxy serving gate passes. Only then may AIGC collect credentials and
+// release the ExternalModel finalizer.
+func (r *Reconciler) reconcileDeletingNativeModel(ctx context.Context, model *v1alpha1.ExternalModel, live tenantResolution) error {
+	if r.APIReader == nil {
+		return errors.New("APIReader is required to wait for native ExternalModel withdrawal")
+	}
+	var gateway v1alpha1.NamespacedObjectReference
+	if len(model.Status.ResolvedRouting) > 1 {
+		return fmt.Errorf("native ExternalModel %s/%s has multiple serving Gateway snapshots during deletion", model.Namespace, model.Name)
+	}
+	if len(model.Status.ResolvedRouting) == 1 {
+		gateway = model.Status.ResolvedRouting[0].NamespacedObjectReference
+	}
+	if live.aitenant != nil {
+		name, namespace, ready := tenant.GatewayRef(live.aitenant)
+		if ready {
+			if gateway.Name != "" && (gateway.Name != name || gateway.Namespace != namespace) {
+				return fmt.Errorf("native ExternalModel %s/%s serving Gateway changed before deletion withdrawal completed", model.Namespace, model.Name)
+			}
+			gateway = v1alpha1.NamespacedObjectReference{Name: name, Namespace: namespace}
+		}
+	}
+	if gateway.Name == "" || gateway.Namespace == "" {
+		return fmt.Errorf("native ExternalModel %s/%s has no serving Gateway identity during deletion", model.Namespace, model.Name)
+	}
+	routing, err := r.resolvedRoutingStatus(ctx, model, gateway, gateway.Namespace, nil, nil)
+	if err != nil {
+		return fmt.Errorf("resolve empty native routing snapshot during ExternalModel deletion: %w", err)
+	}
+	if routing == nil {
+		return errors.New("native ExternalModel identity is not persisted during deletion withdrawal")
+	}
+	if err := r.updateModelStatus(ctx, model, false, reasonNativeRoutingWithdrawn,
+		"ExternalModel deletion is waiting for MaaS to serve an empty provider snapshot", nil, routing); err != nil {
+		return err
+	}
+
+	served, err := r.nativeTenantRoutingServed(ctx, gateway)
+	if err != nil {
+		return err
+	}
+	if !served {
+		return &pendingWithdrawalError{After: attachmentRequeueInterval}
+	}
+	collected, err := r.collectNativeCredentialCopiesAfterServingAck(ctx, gateway, nil)
+	if err != nil {
+		return err
+	}
+	if !collected {
+		return &pendingWithdrawalError{After: attachmentRequeueInterval}
+	}
+
+	current := &v1alpha1.ExternalModel{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(model), current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("re-read native ExternalModel before releasing deletion finalizer: %w", err)
+	}
+	if current.UID != model.UID || current.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	return r.removeExternalModelFinalizer(ctx, current)
 }
 
 // reconcileDeletedModelWithoutOwner performs the final-model cleanup using
@@ -1430,7 +1603,7 @@ func (r *Reconciler) republishHomeWithout(ctx context.Context, deleted *v1alpha1
 	if err != nil {
 		return fmt.Errorf("resolve remaining ExternalModels after deletion: %w", err)
 	}
-	set, rejected := excludeUnsupportedModelSelection(set)
+	set, rejected := excludeUnsupportedModelSelection(set, !live.nativePraxis)
 	if len(set.Routes()) == 0 && len(rejected) > 0 {
 		if err := r.ensureHomeTenantBeforeWrite(ctx, deleted.Namespace, live, gatewayName, gatewayNamespace); err != nil {
 			return err
@@ -1457,7 +1630,7 @@ func homeModelTenantContext(live tenantResolution, gatewayName, gatewayNamespace
 	return modelTenantContext{
 		aitenantUID: live.aitenant.GetUID(), mtcUID: live.mtc.GetUID(),
 		gatewayName: gatewayName, gatewayNamespace: gatewayNamespace,
-		apiTranslationEnabled: live.apiTranslationEnabled,
+		apiTranslationEnabled: live.apiTranslationEnabled, nativePraxis: live.nativePraxis,
 	}
 }
 
@@ -1881,6 +2054,16 @@ func (r *Reconciler) removeExternalProviderFinalizer(ctx context.Context, provid
 // Without the overlay, the tenant's own routes need none of its
 // DestinationRules and credential copies.
 func (r *Reconciler) cleanupOverlay(ctx context.Context, namespace string) error {
+	if err := r.deleteOwnedOverlayConfigMap(ctx, namespace); err != nil {
+		return err
+	}
+	return r.gcTenantState(ctx, namespace, nil, nil)
+}
+
+// deleteOwnedOverlayConfigMap removes only the overlay ConfigMap. Native
+// Praxis uses this during publication before MaaS has acknowledged the
+// serving revision, so credential GC must run separately after that gate.
+func (r *Reconciler) deleteOwnedOverlayConfigMap(ctx context.Context, namespace string) error {
 	var cm corev1.ConfigMap
 	key := client.ObjectKey{Namespace: namespace, Name: r.configMapName()}
 	if err := r.Get(ctx, key, &cm); client.IgnoreNotFound(err) != nil {
@@ -1900,6 +2083,7 @@ type tenantResolution struct {
 	missingConfig         bool
 	status                string
 	apiTranslationEnabled bool
+	nativePraxis          bool
 }
 
 // praxisSelected mirrors maas-controller: absent MaasTenantConfig defaults to
@@ -1936,13 +2120,23 @@ func providerTenantReadinessMessage(live tenantResolution) string {
 		return "owning AITenant is not yet resolvable for MaasTenantConfig"
 	case !live.aitenant.GetDeletionTimestamp().IsZero():
 		return "owning AITenant is being deleted"
-	case live.status != tenant.PayloadProcessingStatusSteady:
+	case !nativePraxisRoutingReady(live):
 		return fmt.Sprintf("MaasTenantConfig selects Praxis but payload-processing-status is %q, expected %q", live.status, tenant.PayloadProcessingStatusSteady)
 	case !tenant.DeployReady(live.aitenant):
 		return "owning AITenant is not DeployReady (Failed or Ready stamp not current for this generation)"
 	default:
 		return ""
 	}
+}
+
+// nativePraxisRoutingReady separates the standalone dataplane from the
+// payload-processing handoff. Native Praxis still requires an explicitly
+// selected Praxis tenant; only its ExtProc-era "steady" marker is irrelevant.
+func nativePraxisRoutingReady(live tenantResolution) bool {
+	if live.nativePraxis {
+		return live.selected
+	}
+	return live.status == tenant.PayloadProcessingStatusSteady
 }
 
 func (r *Reconciler) resolveTenantForNamespace(ctx context.Context, namespace string) (tenantResolution, error) {
@@ -1965,9 +2159,14 @@ func (r *Reconciler) resolveTenantForNamespace(ctx context.Context, namespace st
 	if err != nil {
 		return tenantResolution{}, fmt.Errorf("read MaasTenantConfig.spec.apiTranslation: %w", err)
 	}
+	nativePraxis, found, err := unstructured.NestedBool(mtc.Object, "spec", "nativePraxis")
+	if err != nil {
+		return tenantResolution{}, fmt.Errorf("read MaasTenantConfig.spec.nativePraxis: %w", err)
+	}
 	return tenantResolution{
 		mtc: mtc, aitenant: ait, selected: tenant.UsesPraxis(mtc),
 		status: tenant.PayloadProcessingStatus(mtc), apiTranslationEnabled: apiTranslationEnabled,
+		nativePraxis: found && nativePraxis,
 	}, nil
 }
 
@@ -2010,9 +2209,13 @@ func (r *Reconciler) liveTenantResolution(ctx context.Context, namespace string)
 	if err != nil {
 		return tenantResolution{}, fmt.Errorf("read live MaasTenantConfig.spec.apiTranslation: %w", err)
 	}
+	nativePraxis, found, err := unstructured.NestedBool(mtc.Object, "spec", "nativePraxis")
+	if err != nil {
+		return tenantResolution{}, fmt.Errorf("read live MaasTenantConfig.spec.nativePraxis: %w", err)
+	}
 	resolution := tenantResolution{
 		mtc: mtc, selected: tenant.UsesPraxis(mtc), status: tenant.PayloadProcessingStatus(mtc),
-		apiTranslationEnabled: apiTranslationEnabled,
+		apiTranslationEnabled: apiTranslationEnabled, nativePraxis: found && nativePraxis,
 	}
 	name, ownerNamespace, ok := tenant.OwningAITenantRef(mtc)
 	if !ok {
@@ -2037,7 +2240,7 @@ func (r *Reconciler) livePraxisBeforeWrite(ctx context.Context, namespace string
 	if err != nil {
 		return false, err
 	}
-	if !praxisSelected(live) || live.status != tenant.PayloadProcessingStatusSteady || live.mtc == nil || live.aitenant == nil {
+	if !praxisSelected(live) || !nativePraxisRoutingReady(live) || live.mtc == nil || live.aitenant == nil {
 		return false, nil
 	}
 	if !live.mtc.GetDeletionTimestamp().IsZero() || !live.aitenant.GetDeletionTimestamp().IsZero() {
@@ -2047,6 +2250,9 @@ func (r *Reconciler) livePraxisBeforeWrite(ctx context.Context, namespace string
 		return false, nil
 	}
 	if want.apiTranslationEnabled != live.apiTranslationEnabled {
+		return false, nil
+	}
+	if want.nativePraxis != live.nativePraxis {
 		return false, nil
 	}
 	if want.aitenantUID != "" && live.aitenant.GetUID() != want.aitenantUID {
@@ -2220,8 +2426,9 @@ func (r *Reconciler) validateResolvedRouteSet(ctx context.Context, set *resolver
 // rejected for its own provider references. The overlay selects candidates by
 // client name, so repeated providers across model objects must not affect
 // unrelated models in the namespace. Unequal positive weights are valid and
-// render as Praxis weightedRandom.
-func excludeUnsupportedModelSelection(set *resolver.ResolvedRouteSet) (*resolver.ResolvedRouteSet, map[string]error) {
+// render as Praxis weightedRandom. Native home-model publication does not
+// render a per-model HTTPRoute, so its caller disables the HTTPRoute rule cap.
+func excludeUnsupportedModelSelection(set *resolver.ResolvedRouteSet, enforceHTTPRouteRuleLimit bool) (*resolver.ResolvedRouteSet, map[string]error) {
 	valid := &resolver.ResolvedRouteSet{Models: make([]resolver.ModelRoutes, 0, len(set.Models))}
 	rejected := make(map[string]error)
 	bindings := make(map[string]bool)
@@ -2236,8 +2443,10 @@ func excludeUnsupportedModelSelection(set *resolver.ResolvedRouteSet) (*resolver
 				rejected[model.ModelRef] = err
 			}
 		}
-		if count := modelHTTPRouteRuleCount(model.Routes); count > maxHTTPRouteRules {
-			rejected[model.ModelRef] = fmt.Errorf("%d HTTPRoute rules exceed the Gateway API limit of %d", count, maxHTTPRouteRules)
+		if enforceHTTPRouteRuleLimit {
+			if count := modelHTTPRouteRuleCount(model.Routes); count > maxHTTPRouteRules {
+				rejected[model.ModelRef] = fmt.Errorf("%d HTTPRoute rules exceed the Gateway API limit of %d", count, maxHTTPRouteRules)
+			}
 		}
 		for _, route := range model.Routes {
 			binding := route.ClientName + "\x00" + route.ProviderNamespace + "/" + route.Provider
@@ -2323,14 +2532,15 @@ func explicitlyWeightDisabledModels(set *resolver.ResolvedRouteSet) map[string]b
 // rejected, so its earlier route and candidate are withdrawn as for any other
 // rejected model.
 func (r *Reconciler) validateModelRouteSet(ctx context.Context, set *resolver.ResolvedRouteSet,
-	owners map[string]*v1alpha1.ExternalModel, current *v1alpha1.ExternalModel, report modelStatusReporter) (*resolver.ResolvedRouteSet, error, error) {
-	valid, rejected := excludeUnsupportedModelSelection(set)
+	owners map[string]*v1alpha1.ExternalModel, current *v1alpha1.ExternalModel,
+	enforceHTTPRouteRuleLimit bool, report modelStatusReporter) (*resolver.ResolvedRouteSet, error, error) {
+	valid, rejected := excludeUnsupportedModelSelection(set, enforceHTTPRouteRuleLimit)
 	for name, rejection := range rejected {
 		if owner := owners[name[strings.LastIndexByte(name, '/')+1:]]; owner != nil {
 			if owner.Namespace == current.Namespace && owner.Name == current.Name {
 				continue
 			}
-			if err := r.updateModelStatus(ctx, owner, false, rejectionReason(rejection), rejection.Error(), nil); err != nil {
+			if err := r.updateModelStatus(ctx, owner, false, rejectionReason(rejection), rejection.Error(), nil, nil); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -2339,7 +2549,7 @@ func (r *Reconciler) validateModelRouteSet(ctx context.Context, set *resolver.Re
 	if rejection != nil {
 		// Reported before publishing, so a failed publication cannot leave a
 		// previously Ready status in place.
-		if statusErr := report(false, rejectionReason(rejection), rejection.Error(), nil); statusErr != nil {
+		if statusErr := report(false, rejectionReason(rejection), rejection.Error(), nil, nil); statusErr != nil {
 			return nil, nil, statusErr
 		}
 	}
@@ -2349,7 +2559,7 @@ func (r *Reconciler) validateModelRouteSet(ctx context.Context, set *resolver.Re
 			reason = reasonProviderNotReady
 		}
 		if rejection == nil {
-			if statusErr := report(false, reason, err.Error(), nil); statusErr != nil {
+			if statusErr := report(false, reason, err.Error(), nil, nil); statusErr != nil {
 				return nil, nil, statusErr
 			}
 		}
@@ -2751,20 +2961,32 @@ func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.Exter
 	return nil
 }
 
-func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.ExternalModel, ready bool, reason, message string, env *envelope.Envelope) error {
+func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.ExternalModel, ready bool, reason, message string, env *envelope.Envelope, routing *v1alpha1.ExternalModelResolvedRoutingStatus) error {
 	old := m.DeepCopy()
+	recordPendingProviderWithdrawals(m, old.Status.ResolvedRouting, routing)
+	setResolvedRouting(m, routing)
 	m.Status.ObservedGeneration = m.Generation
 	if ready {
 		m.Status.Phase = resolver.PhaseReady
-		// httpRouteName names the route of a single attachment only.
+		// A native model has no per-model HTTPRoute. MaaS consumes the
+		// resolvedRouting facts and gates its own serving status on the Proxy
+		// revision; legacy models retain their HTTPRoute status.
 		m.Status.HTTPRouteName = ""
-		if len(m.Spec.GatewayRefs) <= 1 {
+		if env != nil && len(m.Spec.GatewayRefs) <= 1 {
 			m.Status.HTTPRouteName = modelRouteName(m.Name)
 		}
 		if env != nil {
 			m.Status.OverlayDigest = env.Revision.Value
 			m.Status.OverlayGeneration = env.Provenance.SourceGeneration
 			setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionTrue, reasonReconciled, message)
+			apiMeta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: conditionNativeRouting, Status: metav1.ConditionFalse,
+				Reason: "LegacyRouting", Message: "native provider facts are not the serving contract for this tenant",
+				ObservedGeneration: m.Generation,
+			})
+		} else if routing != nil {
+			setCondition(&m.Status.Conditions, conditionNativeRouting, metav1.ConditionTrue, reason, message)
+			setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionFalse, reason, "native provider facts are consumed by MaaS; AIGC does not publish an ExtProc overlay")
 		}
 	} else {
 		m.Status.Phase = modelPhaseFailed
@@ -2772,6 +2994,7 @@ func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.External
 			m.Status.Phase = modelPhasePending
 		}
 		setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionFalse, reason, message)
+		setCondition(&m.Status.Conditions, conditionNativeRouting, metav1.ConditionFalse, reason, message)
 		if r.staleRouteName(ctx, m) {
 			m.Status.HTTPRouteName = ""
 		}
@@ -2939,17 +3162,27 @@ func providerDestinationRuleAtGateway(route resolver.Route, gatewayName, ns, ten
 	labels[externalTenantIDLabel] = ownershipTenantID(tenantID)
 	labels[externalGatewayNameLabel] = gatewayName
 	labels[externalGatewayNamespaceLabel] = ns
+	spec := map[string]any{
+		"host":          endpoint.host,
+		"trafficPolicy": map[string]any{"tls": tls},
+	}
+	if gatewayName != "" {
+		// SIMPLE TLS origination is for the Gateway API workload that serves
+		// legacy HTTPRoute backends. A native Praxis Proxy originates and
+		// verifies provider TLS itself, so this policy must not also apply to
+		// its Istio sidecar. Istio requires a workload-selected rule to remain
+		// visible only in the namespace containing the selected workload.
+		spec["exportTo"] = []any{"."}
+		spec["workloadSelector"] = map[string]any{"matchLabels": map[string]any{
+			"gateway.networking.k8s.io/gateway-name": gatewayName,
+		}}
+	} else {
+		spec["exportTo"] = []any{"*"}
+	}
 	return unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
 		"metadata": map[string]any{"name": name, "namespace": ns, "labels": labels},
-		"spec": map[string]any{
-			// The Gateway workload may be in a different namespace from the
-			// tenant-owned transport resources. Export the rule explicitly so
-			// Envoy receives the provider TLS/SNI policy across that boundary.
-			"exportTo":      []any{"*"},
-			"host":          endpoint.host,
-			"trafficPolicy": map[string]any{"tls": tls},
-		},
+		"spec":     spec,
 	}}
 }
 

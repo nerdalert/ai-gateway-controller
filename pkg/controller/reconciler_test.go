@@ -116,6 +116,18 @@ func TestEnableExternalModelRoutesKeepsPostAuthForCompiledChecks(t *testing.T) {
 
 func controllerTestClient(t *testing.T, objects ...client.Object) *Reconciler {
 	t.Helper()
+	for _, object := range objects {
+		secret, ok := object.(*corev1.Secret)
+		if !ok {
+			continue
+		}
+		if secret.UID == "" {
+			secret.UID = types.UID("test-secret-" + secret.Namespace + "-" + secret.Name)
+		}
+		if secret.ResourceVersion == "" {
+			secret.ResourceVersion = "1"
+		}
+	}
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -132,11 +144,64 @@ func controllerTestClient(t *testing.T, objects ...client.Object) *Reconciler {
 	scheme.AddKnownTypeWithName(tenant.AITenantGVK.GroupVersion().WithKind("AITenantList"), &unstructured.UnstructuredList{})
 	scheme.AddKnownTypeWithName(tenant.MaasTenantConfigGVK, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(tenant.MaasTenantConfigGVK.GroupVersion().WithKind("MaasTenantConfigList"), &unstructured.UnstructuredList{})
+	scheme.AddKnownTypeWithName(maasModelRefGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(maasModelRefGVK.GroupVersion().WithKind("MaaSModelRefList"), &unstructured.UnstructuredList{})
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.ExternalModel{}, &v1alpha1.ExternalProvider{}).
 		WithIndex(&v1alpha1.ExternalProvider{}, providerCredentialNameIndex, indexProviderByCredentialName).
 		WithObjects(withTenantExtProcs(objects)...).Build()
-	accepting := interceptor.NewClient(fakeClient, interceptor.Funcs{Get: acceptHomeRoute})
+	accepting := interceptor.NewClient(fakeClient, interceptor.Funcs{
+		Get: acceptHomeRoute,
+		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			if err := c.Create(ctx, object, opts...); err != nil {
+				return err
+			}
+			secret, ok := object.(*corev1.Secret)
+			if !ok {
+				return nil
+			}
+			live := &corev1.Secret{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(secret), live); err != nil {
+				return err
+			}
+			if live.UID == "" || live.ResourceVersion == "" {
+				if live.UID == "" {
+					live.UID = types.UID("test-secret-" + live.Namespace + "-" + live.Name)
+				}
+				if live.ResourceVersion == "" {
+					live.ResourceVersion = "1"
+				}
+				if err := c.Update(ctx, live); err != nil {
+					return err
+				}
+				return c.Get(ctx, client.ObjectKeyFromObject(live), secret)
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := c.Patch(ctx, object, patch, opts...); err != nil {
+				return err
+			}
+			resource, ok := object.(*unstructured.Unstructured)
+			if !ok || resource.GetKind() != "Secret" {
+				return nil
+			}
+			live := &unstructured.Unstructured{}
+			live.SetGroupVersionKind(resource.GroupVersionKind())
+			if err := c.Get(ctx, client.ObjectKeyFromObject(resource), live); err != nil {
+				return err
+			}
+			if live.GetUID() == "" {
+				live.SetUID(types.UID("test-secret-" + live.GetNamespace() + "-" + live.GetName()))
+				live.SetResourceVersion("1")
+				if err := c.Update(ctx, live); err != nil {
+					return err
+				}
+				return c.Get(ctx, client.ObjectKeyFromObject(live), resource)
+			}
+			return nil
+		},
+	})
 	r := &Reconciler{Client: accepting, APIReader: accepting}
 	r.readPodLogs = func(ctx context.Context, namespace, _, container string) (string, error) {
 		if container != externalModelExtProcContainer {
@@ -855,11 +920,37 @@ func TestExternalModelHTTPRouteRuleLimitByFormat(t *testing.T) {
 				t.Fatalf("rule count = %d, rendered rules = %d, want %d", got, len(rules), tc.wantRules)
 			}
 			set := &resolver.ResolvedRouteSet{Models: []resolver.ModelRoutes{{ModelRef: "tenant-a/model", Routes: routes}}}
-			_, rejected := excludeUnsupportedModelSelection(set)
+			_, rejected := excludeUnsupportedModelSelection(set, true)
 			if (rejected["tenant-a/model"] != nil) != tc.wantRejected {
 				t.Fatalf("rejected = %v, want %t", rejected["tenant-a/model"], tc.wantRejected)
 			}
 		})
+	}
+}
+
+func TestExternalModelNativeSelectionDoesNotApplyHTTPRouteRuleLimit(t *testing.T) {
+	routes := make([]resolver.Route, 0, 64)
+	for i := range 64 {
+		routes = append(routes, resolver.Route{
+			Model: "model", ClientName: "public-chat", Namespace: "tenant-a",
+			Provider: fmt.Sprintf("provider-%02d", i), ProviderNamespace: "tenant-a",
+			TargetModel: "target", APIFormat: "openai-chat", Path: "/v1/chat/completions", Weight: 1,
+		})
+	}
+	set := &resolver.ResolvedRouteSet{Models: []resolver.ModelRoutes{{ModelRef: "tenant-a/model", Routes: routes}}}
+	if got := modelHTTPRouteRuleCount(routes); got != 130 {
+		t.Fatalf("HTTPRoute rule count = %d, want 130", got)
+	}
+
+	if _, rejected := excludeUnsupportedModelSelection(set, true); rejected["tenant-a/model"] == nil {
+		t.Fatal("legacy HTTPRoute selection accepted 130 rules, want Gateway API limit rejection")
+	}
+	native, rejected := excludeUnsupportedModelSelection(set, false)
+	if err := rejected["tenant-a/model"]; err != nil {
+		t.Fatalf("native selection rejected provider candidates for HTTPRoute rule count: %v", err)
+	}
+	if got := len(native.Routes()); got != len(routes) {
+		t.Fatalf("native selection retained %d routes, want %d", got, len(routes))
 	}
 }
 
@@ -992,6 +1083,31 @@ func TestProviderTransportUsesCredentialNameForCATrust(t *testing.T) {
 	want := map[string]any{"mode": "SIMPLE", "sni": "provider.example.com", "credentialName": "provider-ca"}
 	if !reflect.DeepEqual(tls, want) {
 		t.Fatalf("DestinationRule TLS = %#v, want %#v", tls, want)
+	}
+}
+
+func TestProviderDestinationRuleScopesTLSToGatewayWorkload(t *testing.T) {
+	route := resolver.Route{Provider: "provider", Endpoint: "provider.example.com"}
+	destination := providerDestinationRuleAtGateway(route, "maas-default-gateway", "maas-system", "tenant")
+	selector, found, err := unstructured.NestedStringMap(destination.Object, "spec", "workloadSelector", "matchLabels")
+	if err != nil || !found {
+		t.Fatalf("Gateway workload selector missing: found=%v err=%v", found, err)
+	}
+	if selector["gateway.networking.k8s.io/gateway-name"] != "maas-default-gateway" {
+		t.Fatalf("Gateway workload selector = %#v", selector)
+	}
+	exportTo, found, err := unstructured.NestedStringSlice(destination.Object, "spec", "exportTo")
+	if err != nil || !found || !reflect.DeepEqual(exportTo, []string{"."}) {
+		t.Fatalf("Gateway-scoped DestinationRule exportTo = %#v, found=%v err=%v; want only the current namespace", exportTo, found, err)
+	}
+
+	legacyHelper := providerDestinationRule(route, "maas-system")
+	if _, found, err := unstructured.NestedMap(legacyHelper.Object, "spec", "workloadSelector"); err != nil || found {
+		t.Fatalf("helper without a Gateway identity should not invent a selector: found=%v err=%v", found, err)
+	}
+	legacyExportTo, found, err := unstructured.NestedStringSlice(legacyHelper.Object, "spec", "exportTo")
+	if err != nil || !found || !reflect.DeepEqual(legacyExportTo, []string{"*"}) {
+		t.Fatalf("unselected DestinationRule exportTo = %#v, found=%v err=%v; want existing mesh-wide visibility", legacyExportTo, found, err)
 	}
 }
 
@@ -3405,7 +3521,7 @@ func TestStatusWriteErrorsAreReturned(t *testing.T) {
 			model := &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: "tenant-a"}}
 			r := controllerTestClient(t, model)
 			r.Client = failingStatusClient{Client: r.Client, err: injected}
-			if err := r.updateModelStatus(context.Background(), model, true, reasonReconciled, "status test", nil); err == nil {
+			if err := r.updateModelStatus(context.Background(), model, true, reasonReconciled, "status test", nil, nil); err == nil {
 				t.Fatalf("status update returned nil for %v", injected)
 			}
 		})
@@ -4097,7 +4213,7 @@ func TestHomeRouteFailureReportsOnlyCurrentModelSkips(t *testing.T) {
 	var reason, message string
 	r := &Reconciler{}
 	_, err := r.handleHomeRouteResolutionError(context.Background(), "tenant-a", modelTenantContext{}, set, "current", "uid", resolver.ErrNoRoutes,
-		func(_ bool, gotReason, gotMessage string, _ *envelope.Envelope) error {
+		func(_ bool, gotReason, gotMessage string, _ *envelope.Envelope, _ *v1alpha1.ExternalModelResolvedRoutingStatus) error {
 			reason, message = gotReason, gotMessage
 			return nil
 		})
@@ -4858,6 +4974,29 @@ func TestReconcileProviderClaimsAndReportsPendingWhenTenantResolutionFails(t *te
 	}
 }
 
+func TestNativePraxisRoutingDoesNotDependOnPayloadProcessingSteady(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		native    bool
+		selected  bool
+		status    string
+		wantReady bool
+	}{
+		{name: "native selected without legacy handoff", native: true, selected: true, status: tenant.PayloadProcessingStatusCleanupComplete, wantReady: true},
+		{name: "native selected with absent handoff", native: true, selected: true, status: "", wantReady: true},
+		{name: "native selector switched away", native: true, selected: false, status: tenant.PayloadProcessingStatusSteady, wantReady: false},
+		{name: "legacy waits for steady", selected: true, status: tenant.PayloadProcessingStatusCleanupComplete, wantReady: false},
+		{name: "legacy accepts steady", selected: true, status: tenant.PayloadProcessingStatusSteady, wantReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nativePraxisRoutingReady(tenantResolution{nativePraxis: tc.native, selected: tc.selected, status: tc.status})
+			if got != tc.wantReady {
+				t.Fatalf("nativePraxisRoutingReady() = %v, want %v", got, tc.wantReady)
+			}
+		})
+	}
+}
+
 type failingAITenantReader struct {
 	client.Reader
 }
@@ -4994,7 +5133,7 @@ func TestHomeModelPublicationReportsOneStatus(t *testing.T) {
 			for _, reportErr := range []error{nil, errors.New("status write failed")} {
 				calls := 0
 				publication := tc.publication
-				publication.report = func(ready bool, reason, _ string, _ *envelope.Envelope) error {
+				publication.report = func(ready bool, reason, _ string, _ *envelope.Envelope, _ *v1alpha1.ExternalModelResolvedRoutingStatus) error {
 					calls++
 					if reason != tc.wantReason || ready != (reason == reasonReconciled) {
 						t.Errorf("status ready=%v reason=%s; want %s", ready, reason, tc.wantReason)

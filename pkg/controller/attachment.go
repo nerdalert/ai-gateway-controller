@@ -46,19 +46,20 @@ import (
 // namespace with no MaasTenantConfig attaches implicitly to the default
 // tenant's Gateway, as the default tenant served every namespace in 3.5.
 const (
-	reasonTenantNotResolved       = "TenantNotResolved"
-	reasonGatewayNotManaged       = "GatewayNotManaged"
-	reasonAmbiguousTenant         = "AmbiguousTenant"
-	reasonTenantNotPraxis         = "TenantNotPraxis"
-	reasonTenantNotSteady         = "TenantNotSteady"
-	reasonModelNameConflict       = "ModelNameConflict"
-	reasonTooManyProviders        = "TooManyProviders"
-	reasonInvalidName             = "InvalidName"
-	reasonInvalidProviderRef      = resolver.ReasonInvalidProviderRef
-	reasonTranslationDisabled     = "APITranslationDisabled"
-	reasonOverlayCapacityExceeded = "OverlayCapacityExceeded"
-	reasonAttachmentPending       = "AttachmentPending"
-	reasonExtProcNotReady         = "ExtProcNotReady"
+	reasonTenantNotResolved           = "TenantNotResolved"
+	reasonGatewayNotManaged           = "GatewayNotManaged"
+	reasonAmbiguousTenant             = "AmbiguousTenant"
+	reasonTenantNotPraxis             = "TenantNotPraxis"
+	reasonTenantNotSteady             = "TenantNotSteady"
+	reasonModelNameConflict           = "ModelNameConflict"
+	reasonTooManyProviders            = "TooManyProviders"
+	reasonInvalidName                 = "InvalidName"
+	reasonInvalidProviderRef          = resolver.ReasonInvalidProviderRef
+	reasonTranslationDisabled         = "APITranslationDisabled"
+	reasonOverlayCapacityExceeded     = "OverlayCapacityExceeded"
+	reasonAttachmentPending           = "AttachmentPending"
+	reasonExtProcNotReady             = "ExtProcNotReady"
+	reasonNativeAttachmentUnsupported = "NativeAttachmentUnsupported"
 
 	modelPhasePending = "Pending"
 	modelPhaseFailed  = "Failed"
@@ -77,13 +78,15 @@ const (
 	// own objects are removed; the home attachment keeps externalModelFinalizer.
 	attachmentFinalizer = "inference.opendatahub.io/external-model-attachment-cleanup"
 
-	annotationAttachmentModel       = "inference.opendatahub.io/attachment-model"
-	annotationAttachmentGateway     = "inference.opendatahub.io/attachment-gateway"
-	annotationAttachmentRules       = "inference.opendatahub.io/attachment-destination-rules"
-	annotationAttachmentCredentials = "inference.opendatahub.io/attachment-credentials"
-	annotationAttachmentIdentity    = "inference.opendatahub.io/attachment-identity"
-	annotationWithdrawalCandidates  = "inference.opendatahub.io/provider-withdrawal-candidates"
-	annotationCredentialSource      = "inference.opendatahub.io/credential-source"
+	annotationAttachmentModel                 = "inference.opendatahub.io/attachment-model"
+	annotationAttachmentGateway               = "inference.opendatahub.io/attachment-gateway"
+	annotationAttachmentRules                 = "inference.opendatahub.io/attachment-destination-rules"
+	annotationAttachmentCredentials           = "inference.opendatahub.io/attachment-credentials"
+	annotationAttachmentIdentity              = "inference.opendatahub.io/attachment-identity"
+	annotationWithdrawalCandidates            = "inference.opendatahub.io/provider-withdrawal-candidates"
+	annotationCredentialSource                = "inference.opendatahub.io/credential-source"
+	annotationCredentialSourceUID             = "inference.opendatahub.io/credential-source-uid"
+	annotationCredentialSourceResourceVersion = "inference.opendatahub.io/credential-source-resource-version"
 
 	// ippRouteManager marks the HTTPRoutes IPP's ExternalModel controller
 	// creates. IPP names them after the model.
@@ -103,6 +106,7 @@ type attachmentTenant struct {
 	aitenantUID           types.UID
 	mtcUID                types.UID
 	apiTranslationEnabled bool
+	nativePraxis          bool
 }
 
 // handoff is the tenant handoff state the attachment was gated on, re-checked
@@ -111,13 +115,14 @@ func (t attachmentTenant) handoff() modelTenantContext {
 	return modelTenantContext{
 		aitenantUID: t.aitenantUID, mtcUID: t.mtcUID,
 		gatewayName: t.gateway.Name, gatewayNamespace: t.gateway.Namespace,
-		apiTranslationEnabled: t.apiTranslationEnabled,
+		apiTranslationEnabled: t.apiTranslationEnabled, nativePraxis: t.nativePraxis,
 	}
 }
 
 // attachmentResult is the outcome of one gateway attachment.
 type attachmentResult struct {
 	gateway      v1alpha1.NamespacedObjectReference
+	routing      *v1alpha1.ExternalModelResolvedRoutingStatus
 	ready        bool
 	pending      bool
 	requeueAfter time.Duration
@@ -148,6 +153,7 @@ type attachedModel struct {
 	routeName string
 	routes    []resolver.Route // stable IDs and credentials rewritten for the tenant
 	copies    []credentialCopy
+	routing   *v1alpha1.ExternalModelResolvedRoutingStatus
 	reason    string
 	message   string
 	// denied reports a provider reference that is not permitted; the
@@ -464,6 +470,7 @@ func (r *Reconciler) gateAttachmentTenant(ctx context.Context, ait *unstructured
 		}
 		t.aitenantUID, t.mtcUID = live.aitenant.GetUID(), live.mtc.GetUID()
 		t.apiTranslationEnabled = live.apiTranslationEnabled
+		t.nativePraxis = live.nativePraxis
 		result.ready = true
 	}
 	return t, result, false, nil
@@ -510,12 +517,13 @@ func (r *Reconciler) reconcileAttachedModel(ctx context.Context, model *v1alpha1
 	results := make([]attachmentResult, len(targets))
 	homeReported := false
 	if home >= 0 {
-		result, homeErr = r.reconcileHomeModel(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}, model, func(ready bool, reason, message string, env *envelope.Envelope) error {
-			homeReported = true
-			results[home] = attachmentResult{gateway: targets[home].result.gateway, ready: ready, pending: waitingReason(reason), reason: reason, message: message,
-				routeName: modelRouteName(model.Name), env: env}
-			return nil
-		})
+		result, homeErr = r.reconcileHomeModel(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}, model,
+			func(ready bool, reason, message string, env *envelope.Envelope, routing *v1alpha1.ExternalModelResolvedRoutingStatus) error {
+				homeReported = true
+				results[home] = attachmentResult{gateway: targets[home].result.gateway, routing: routing, ready: ready, pending: waitingReason(reason), reason: reason, message: message,
+					routeName: modelRouteName(model.Name), env: env}
+				return nil
+			})
 		if homeErr != nil {
 			errs = append(errs, homeErr)
 		}
@@ -580,7 +588,7 @@ func (r *Reconciler) reconcileAttachedModel(ctx context.Context, model *v1alpha1
 		// result from us would flip it against IPP's Ready (see
 		// ippServesModel). Results written earlier are removed, so MaaS reads
 		// IPP's route again.
-		if err := r.clearGatewayStatus(ctx, model); err != nil {
+		if err := r.clearAllGatewayStatus(ctx, model); err != nil {
 			errs = append(errs, err)
 		}
 	case len(results) > 0:
@@ -619,6 +627,12 @@ func failedAttachment(result attachmentResult, err error) attachmentResult {
 func (r *Reconciler) writeAttachedStatus(ctx context.Context, model *v1alpha1.ExternalModel, results []attachmentResult) error {
 	old := model.DeepCopy()
 	model.Status.Gateways = gatewayStatuses(model, results)
+	model.Status.ResolvedRouting = nil
+	for _, res := range results {
+		if res.routing != nil {
+			model.Status.ResolvedRouting = append(model.Status.ResolvedRouting, *res.routing)
+		}
+	}
 	for _, res := range results {
 		if res.ready {
 			continue
@@ -724,6 +738,9 @@ func (r *Reconciler) hasHomeRoute(ctx context.Context, model *v1alpha1.ExternalM
 // setModelStatus writes the model status with an explicit phase.
 func (r *Reconciler) setModelStatus(ctx context.Context, m *v1alpha1.ExternalModel, phase string, ready bool, reason, message, routeName string) error {
 	old := m.DeepCopy()
+	if !ready {
+		m.Status.ResolvedRouting = nil
+	}
 	applyModelStatus(m, phase, ready, reason, message, routeName)
 	return r.patchModelStatus(ctx, old, m)
 }
@@ -761,6 +778,11 @@ func (r *Reconciler) patchModelStatus(ctx context.Context, old, m *v1alpha1.Exte
 // another namespace.
 func (r *Reconciler) reconcileAttachment(ctx context.Context, model *v1alpha1.ExternalModel, t attachmentTenant) (attachmentResult, error) {
 	result := attachmentResult{gateway: t.gateway, routeName: attachmentRouteName(model, t.gateway)}
+	if t.nativePraxis {
+		result.reason = reasonNativeAttachmentUnsupported
+		result.message = "native Praxis currently accepts tenant-local ExternalModels without gatewayRefs"
+		return result, nil
+	}
 	candidates, err := r.attachmentCandidates(ctx, t)
 	if err != nil {
 		return result, err
@@ -920,6 +942,11 @@ func (r *Reconciler) reconcileEligibleAttachment(ctx context.Context, model *v1a
 	if err := r.gcAttachmentState(ctx, t.namespace, excludedRoutes(admitted)); err != nil {
 		return result, err
 	}
+	routing, err := r.resolvedRoutingStatus(ctx, model, t.gateway, t.namespace, self.routes, self.copies)
+	if err != nil {
+		return result, fmt.Errorf("native routing facts are not current: %w", err)
+	}
+	result.routing = routing
 	idx := slices.IndexFunc(admitted, func(c attachedModel) bool { return c.model.UID == model.UID })
 	switch {
 	case idx >= 0 && admitted[idx].reason != "":
@@ -942,7 +969,7 @@ func (r *Reconciler) reconcileEligibleAttachment(ctx context.Context, model *v1a
 // waitingReason reports a reason that is waited for, not a failure: the model
 // is Pending and rechecked.
 func waitingReason(reason string) bool {
-	return reason == reasonExtProcNotReady || reason == reasonAttachmentPending
+	return reason == reasonExtProcNotReady || reason == reasonAttachmentPending || reason == reasonNativeRoutingPending
 }
 
 // extProcServes reports whether the tenant's ExternalModel ExtProc serves the
@@ -1320,7 +1347,7 @@ func (r *Reconciler) attachmentCandidates(ctx context.Context, t attachmentTenan
 			group.Models = append(group.Models, resolver.ModelRoutes{ModelRef: c.model.Namespace + "/" + c.model.Name, Routes: c.routes})
 		}
 	}
-	if _, rejected := excludeUnsupportedModelSelection(group); len(rejected) > 0 {
+	if _, rejected := excludeUnsupportedModelSelection(group, true); len(rejected) > 0 {
 		for i := range candidates {
 			if err := rejected[candidates[i].model.Namespace+"/"+candidates[i].model.Name]; err != nil {
 				candidates[i].reason, candidates[i].message = reasonReconcileFailed, err.Error()
@@ -2218,7 +2245,14 @@ func (r *Reconciler) applyCredentialCopies(ctx context.Context, a attachedModel,
 		if !ok {
 			return fmt.Errorf("%w: Secret %s/%s is missing key %s", errCredentialNotReady, copied.sourceNamespace, copied.sourceName, copied.key)
 		}
-		annotations := map[string]any{annotationCredentialSource: copied.source()}
+		if source.UID == "" || source.ResourceVersion == "" {
+			return fmt.Errorf("%w: Secret %s/%s has no API resource identity", errCredentialNotReady, copied.sourceNamespace, copied.sourceName)
+		}
+		annotations := map[string]any{
+			annotationCredentialSource:                copied.source(),
+			annotationCredentialSourceUID:             string(source.UID),
+			annotationCredentialSourceResourceVersion: source.ResourceVersion,
+		}
 		if copied.header != "" {
 			annotations[tenant.AnnotationCredentialHeader] = copied.header
 		}
@@ -2383,6 +2417,20 @@ func (r *Reconciler) gcAttachmentState(ctx context.Context, tenantNamespace stri
 // tenant's own HTTPRoutes given: the tenant-local path knows the routes it
 // applies before the cache does.
 func (r *Reconciler) gcTenantState(ctx context.Context, tenantNamespace string, withdrawn map[types.NamespacedName]bool, own []map[string]string) error {
+	return r.gcTenantStateWithNativeCredentialCopies(ctx, tenantNamespace, withdrawn, own, nil)
+}
+
+// gcTenantStateWithNativeCredentialCopies is gcTenantState with the desired
+// credential copies from the currently resolving native home-model set. The
+// caller supplies these because that model's new resolvedRouting status may
+// not yet be visible to the informer cache while publication is in progress.
+func (r *Reconciler) gcTenantStateWithNativeCredentialCopies(
+	ctx context.Context,
+	tenantNamespace string,
+	withdrawn map[types.NamespacedName]bool,
+	own []map[string]string,
+	desiredNativeCopies []credentialCopy,
+) error {
 	if tenantNamespace == "" {
 		// Never collect across namespaces.
 		return nil
@@ -2409,6 +2457,22 @@ func (r *Reconciler) gcTenantState(ctx context.Context, tenantNamespace string, 
 			keepCopies[name] = true
 		}
 	}
+	// Native Praxis has no per-model HTTPRoute annotation for its credential
+	// references. Keep copies named by the validated resolvedRouting status;
+	// otherwise deleting any unrelated model could collect a Secret still used
+	// by another model's native Proxy configuration.
+	nativeCopies, err := r.nativeRoutingCredentialCopies(ctx, tenantNamespace)
+	if err != nil {
+		return err
+	}
+	for name := range nativeCopies {
+		keepCopies[name] = true
+	}
+	for _, copied := range desiredNativeCopies {
+		if copied.name != "" {
+			keepCopies[copied.name] = true
+		}
+	}
 	owned := client.MatchingLabels{"app.kubernetes.io/managed-by": "ai-gateway-controller"}
 	rules := &unstructured.UnstructuredList{}
 	rules.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "DestinationRuleList"})
@@ -2429,9 +2493,14 @@ func (r *Reconciler) gcTenantState(ctx context.Context, tenantNamespace string, 
 	if err := r.List(ctx, copies, client.InNamespace(tenantNamespace), owned, client.MatchingLabels{tenant.LabelCredentialCopy: "true"}); err != nil {
 		return fmt.Errorf("list credential copies: %w", err)
 	}
+	nativePresent, nativeServed, err := r.nativeCredentialCleanupReady(ctx, tenantNamespace)
+	if err != nil {
+		return err
+	}
+	keepAllCopies := nativePresent && !nativeServed
 	for i := range copies.Items {
 		copied := &copies.Items[i]
-		if keepCopies[copied.GetName()] || copied.GetAnnotations()[annotationCredentialSource] == "" {
+		if keepAllCopies || keepCopies[copied.GetName()] || copied.GetAnnotations()[annotationCredentialSource] == "" {
 			continue
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, copied)); err != nil {
@@ -2439,6 +2508,62 @@ func (r *Reconciler) gcTenantState(ctx context.Context, tenantNamespace string, 
 		}
 	}
 	return nil
+}
+
+// nativeRoutingCredentialCopies returns same-Gateway-namespace credential
+// Secrets that are still named by a current AIGC resolvedRouting snapshot.
+// MaaS consumes this status to build its Proxy overlay. Secret bytes are never
+// read here; only the published Secret reference is used as a retention key.
+func (r *Reconciler) nativeRoutingCredentialCopies(ctx context.Context, gatewayNamespace string) (map[string]bool, error) {
+	models := &unstructured.UnstructuredList{}
+	models.SetGroupVersionKind(schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalModelList"})
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if err := reader.List(ctx, models); err != nil {
+		if apierrors.IsNotFound(err) || apiMeta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list ExternalModels for native credential retention: %w", err)
+	}
+	keep := make(map[string]bool)
+	for i := range models.Items {
+		// MaaS treats a terminating native ExternalModel as withdrawn from the
+		// tenant snapshot. Its provider credential copies are therefore no
+		// longer desired once MaaS acknowledges the serving revision.
+		if !models.Items[i].GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		routing, found, err := unstructured.NestedSlice(models.Items[i].Object, "status", "resolvedRouting")
+		if err != nil || !found {
+			continue
+		}
+		for _, rawRouting := range routing {
+			entry, ok := rawRouting.(map[string]any)
+			if !ok {
+				continue
+			}
+			if namespace, _ := entry["namespace"].(string); namespace != gatewayNamespace {
+				continue
+			}
+			providers, _ := entry["providers"].([]any)
+			for _, rawProvider := range providers {
+				provider, ok := rawProvider.(map[string]any)
+				if !ok {
+					continue
+				}
+				authentication, _ := provider["authentication"].(map[string]any)
+				secretRef, _ := authentication["secretRef"].(map[string]any)
+				secretNamespace, _ := secretRef["namespace"].(string)
+				secretName, _ := secretRef["name"].(string)
+				if secretNamespace == gatewayNamespace && secretName != "" {
+					keep[secretName] = true
+				}
+			}
+		}
+	}
+	return keep, nil
 }
 
 // collectDeletedAttachments deletes the credential copies and DestinationRules
@@ -2540,14 +2665,26 @@ func (r *Reconciler) setAttachmentFinalizer(ctx context.Context, model *v1alpha1
 	return nil
 }
 
-// clearGatewayStatus removes the per-gateway results of a model without
-// Gateway attachments.
+// clearGatewayStatus removes per-Gateway attachment results after the model
+// no longer has Gateway attachments. With no attachment results, the shared
+// resolvedRouting field belongs to the model's home tenant and must survive
+// until reconcileHomeModel replaces or withdraws it.
 func (r *Reconciler) clearGatewayStatus(ctx context.Context, model *v1alpha1.ExternalModel) error {
 	if len(model.Status.Gateways) == 0 {
 		return nil
 	}
+	return r.clearAllGatewayStatus(ctx, model)
+}
+
+// clearAllGatewayStatus removes every AIGC routing snapshot when another
+// serving owner, such as legacy IPP, is authoritative for the model.
+func (r *Reconciler) clearAllGatewayStatus(ctx context.Context, model *v1alpha1.ExternalModel) error {
+	if len(model.Status.Gateways) == 0 && len(model.Status.ResolvedRouting) == 0 {
+		return nil
+	}
 	old := model.DeepCopy()
 	model.Status.Gateways = nil
+	model.Status.ResolvedRouting = nil
 	return r.patchModelStatus(ctx, old, model)
 }
 

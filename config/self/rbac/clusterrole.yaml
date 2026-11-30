@@ -34,8 +34,15 @@ rules:
 # Read and watch subscriptions and model refs so a guardrail list change
 # updates the tenant. This controller does not write them.
 - apiGroups: ["maas.opendatahub.io"]
-  resources: ["maassubscriptions", "maasmodelrefs"]
+  resources: ["maassubscriptions", "maasmodelrefs", "maasexternalmodelroutingacks"]
   verbs: ["get", "list", "watch"]
+# Native ExternalModel serving acknowledgements compare MaaS's acknowledgement
+# with the live serving Proxy. Proxy names and namespaces are resolved from
+# tenant routing facts at runtime, so the standalone controller needs a
+# cluster-scoped read permission; it never lists or mutates Proxies.
+- apiGroups: ["praxis.io"]
+  resources: ["proxies"]
+  verbs: ["get"]
 # Resources rendered from the vendored overlay, one set per praxis tenant.
 - apiGroups: [""]
   resources: ["services", "serviceaccounts", "configmaps"]

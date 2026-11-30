@@ -465,6 +465,28 @@ func (r *Reconciler) readAppliedModelRoutes(ctx context.Context, namespace strin
 }
 
 func (r *Reconciler) providerTransportStillInUse(ctx context.Context, namespace, providerName string) (bool, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var models v1alpha1.ExternalModelList
+	if err := reader.List(ctx, &models); err != nil {
+		return false, fmt.Errorf("list ExternalModels before deleting provider %s/%s: %w", namespace, providerName, err)
+	}
+	for i := range models.Items {
+		model := &models.Items[i]
+		inUse, err := r.providerTransportUsedByModel(ctx, model, namespace, providerName)
+		if err != nil {
+			return false, err
+		}
+		if inUse {
+			return true, nil
+		}
+	}
+	return r.providerTransportUsedByPublishedOrAppliedRoute(ctx, namespace, providerName)
+}
+
+func (r *Reconciler) providerTransportUsedByPublishedOrAppliedRoute(ctx context.Context, namespace, providerName string) (bool, error) {
 	env, err := r.readPublishedEnvelope(ctx, namespace)
 	if err != nil {
 		return false, err
@@ -491,6 +513,10 @@ func (r *Reconciler) providerTransportStillInUse(ctx context.Context, namespace,
 			return true, nil
 		}
 	}
+	return r.providerTransportUsedByAttachmentRoute(ctx, namespace, providerName)
+}
+
+func (r *Reconciler) providerTransportUsedByAttachmentRoute(ctx context.Context, namespace, providerName string) (bool, error) {
 	// Attached routes live in the source ExternalModel namespace and do not
 	// carry the home-route label parsed above. They still use this namespace's
 	// provider Service, so the provider finalizer must wait for their staged
@@ -506,6 +532,111 @@ func (r *Reconciler) providerTransportStillInUse(ctx context.Context, namespace,
 		}
 	}
 	return false, nil
+}
+
+func (r *Reconciler) providerTransportUsedByModel(
+	ctx context.Context,
+	model *v1alpha1.ExternalModel,
+	providerNamespace, providerName string,
+) (bool, error) {
+	if !r.namespaceAllowed(model.Namespace) {
+		return false, nil
+	}
+	resolvedUse := false
+	for _, routing := range model.Status.ResolvedRouting {
+		if resolvedRoutingUsesProvider(routing, model.Namespace, providerNamespace, providerName) {
+			resolvedUse = true
+		}
+	}
+	pending := matchingProviderWithdrawals(model, providerNamespace, providerName)
+	var live *tenantResolution
+	if resolvedUse || len(pending) > 0 {
+		resolved, err := r.liveTenantResolution(ctx, model.Namespace)
+		if err != nil {
+			return false, fmt.Errorf("resolve tenant mode for ExternalModel %s/%s before deleting provider %s/%s: %w",
+				model.Namespace, model.Name, providerNamespace, providerName, err)
+		}
+		live = &resolved
+		if live.nativePraxis && resolvedUse {
+			return true, nil
+		}
+		if live.nativePraxis {
+			unservedWithdrawal, err := r.hasUnservedProviderWithdrawal(ctx, model, pending)
+			if err != nil {
+				return false, err
+			}
+			if unservedWithdrawal {
+				return true, nil
+			}
+		}
+	}
+	if len(model.Spec.GatewayRefs) != 0 || !modelReferencesProvider(model, providerNamespace, providerName) {
+		return false, nil
+	}
+	if live == nil {
+		resolved, err := r.liveTenantResolution(ctx, model.Namespace)
+		if err != nil {
+			return false, fmt.Errorf("resolve tenant mode for ExternalModel %s/%s before deleting provider %s/%s: %w",
+				model.Namespace, model.Name, providerNamespace, providerName, err)
+		}
+		live = &resolved
+	}
+	return live.nativePraxis, nil
+}
+
+func (r *Reconciler) hasUnservedProviderWithdrawal(
+	ctx context.Context,
+	model *v1alpha1.ExternalModel,
+	pending []v1alpha1.ExternalModelProviderWithdrawalStatus,
+) (bool, error) {
+	for _, withdrawal := range pending {
+		served, err := r.nativeExternalModelRoutingServed(ctx, model.Namespace, model.Name, string(model.UID), withdrawal.Gateway)
+		if err != nil {
+			return false, err
+		}
+		if !served {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func matchingProviderWithdrawals(
+	model *v1alpha1.ExternalModel,
+	providerNamespace, providerName string,
+) []v1alpha1.ExternalModelProviderWithdrawalStatus {
+	matching := make([]v1alpha1.ExternalModelProviderWithdrawalStatus, 0)
+	for _, pending := range model.Status.PendingProviderWithdrawals {
+		if pending.Provider.Name == providerName && normalizedSecretNamespace(pending.Provider.Namespace, model.Namespace) == providerNamespace {
+			matching = append(matching, pending)
+		}
+	}
+	return matching
+}
+
+func modelReferencesProvider(model *v1alpha1.ExternalModel, providerNamespace, providerName string) bool {
+	for _, ref := range model.Spec.ExternalProviderRefs {
+		namespace := ref.Ref.Namespace
+		if namespace == "" {
+			namespace = model.Namespace
+		}
+		if namespace == providerNamespace && ref.Ref.Name == providerName {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvedRoutingUsesProvider(
+	routing v1alpha1.ExternalModelResolvedRoutingStatus,
+	modelNamespace, providerNamespace, providerName string,
+) bool {
+	for _, provider := range routing.Providers {
+		if provider.Provider.Name == providerName && normalizedSecretNamespace(provider.Provider.Namespace, modelNamespace) == providerNamespace {
+			return true
+		}
+	}
+	return false
 }
 
 // namesProviderOutside reports a scoped stable ID that names a provider

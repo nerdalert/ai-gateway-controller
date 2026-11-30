@@ -81,6 +81,29 @@ func TestInstalledLegacySchemaCompatibility(t *testing.T) {
 			if crd.Spec.Names.Kind == "ExternalModel" {
 				status.Properties["overlayDigest"] = apiextensionsv1.JSONSchemaProps{Type: "string"}
 				status.Properties["overlayGeneration"] = apiextensionsv1.JSONSchemaProps{Type: "integer", Format: "int64"}
+				routing, ok := actual.Properties["status"].Properties["resolvedRouting"]
+				require.True(t, ok, "ExternalModel status must publish the additive resolvedRouting contract")
+				assert.Equal(t, "array", routing.Type)
+				require.NotNil(t, routing.XListType)
+				assert.Equal(t, "map", *routing.XListType)
+				assert.Equal(t, []string{"namespace", "name"}, routing.XListMapKeys)
+				entry := routing.Items.Schema
+				assert.Equal(t, "^sha256:[0-9a-f]{64}$", entry.Properties["revision"].Pattern)
+				assert.Contains(t, entry.Required, "sourceUID")
+				providers := entry.Properties["providers"]
+				assert.Nil(t, providers.MinItems, "an empty provider list is a valid explicit routing withdrawal")
+				auth := providers.Items.Schema.Properties["authentication"].Properties
+				assert.Contains(t, auth, "sourceSecretRef")
+				assert.Contains(t, auth, "sourceSecretUID")
+				assert.NotContains(t, auth, "value", "provider credential bytes must not be published in status")
+				withdrawals := actual.Properties["status"].Properties["pendingProviderWithdrawals"]
+				assert.Equal(t, "array", withdrawals.Type)
+				assert.NotNil(t, withdrawals.Items)
+				assert.Contains(t, withdrawals.Items.Schema.Properties, "providerUID")
+				assert.Contains(t, withdrawals.Items.Schema.Properties, "gateway")
+				assert.NotContains(t, withdrawals.Items.Schema.Properties, "credential")
+				delete(actual.Properties["status"].Properties, "resolvedRouting")
+				delete(actual.Properties["status"].Properties, "pendingProviderWithdrawals")
 				spec := actual.Properties["spec"]
 				delete(spec.Properties, "gatewayRefs")
 				ref := spec.Properties["externalProviderRefs"].Items.Schema.Properties["ref"]

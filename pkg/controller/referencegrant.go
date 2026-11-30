@@ -70,6 +70,37 @@ func (r *Reconciler) referencePermitted(ctx context.Context, modelNamespace stri
 	return false, nil
 }
 
+// referencePermittedLive rechecks a cross-namespace provider grant directly
+// against the API server before AIGC publishes native routing facts. A cache
+// that still contains a revoked grant must not authorize a new MaaS Proxy
+// revision.
+func (r *Reconciler) referencePermittedLive(ctx context.Context, modelNamespace string, provider types.NamespacedName) (bool, error) {
+	if r.APIReader == nil {
+		return false, errors.New("APIReader is required to verify live ReferenceGrants")
+	}
+	grants := &unstructured.UnstructuredList{}
+	grants.SetGroupVersionKind(referenceGrantGVK.GroupVersion().WithKind("ReferenceGrantList"))
+	if err := r.APIReader.List(ctx, grants, client.InNamespace(provider.Namespace)); err != nil {
+		return false, fmt.Errorf("read live ReferenceGrants in %s: %w", provider.Namespace, err)
+	}
+	group := v1alpha1.GroupVersion.Group
+	for i := range grants.Items {
+		from, _, _ := unstructured.NestedSlice(grants.Items[i].Object, "spec", "from")
+		to, _, _ := unstructured.NestedSlice(grants.Items[i].Object, "spec", "to")
+		if slices.ContainsFunc(from, func(raw any) bool {
+			f, _ := raw.(map[string]any)
+			return f["group"] == group && f["kind"] == "ExternalModel" && f["namespace"] == modelNamespace
+		}) && slices.ContainsFunc(to, func(raw any) bool {
+			t, _ := raw.(map[string]any)
+			name, _ := t["name"].(string)
+			return t["group"] == group && t["kind"] == "ExternalProvider" && (name == "" || name == provider.Name)
+		}) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // foreignProviders returns the providers in other namespaces that the models
 // reference and a ReferenceGrant permits the model namespace to reference.
 // Like an attachment's providers they are validated here, not through their

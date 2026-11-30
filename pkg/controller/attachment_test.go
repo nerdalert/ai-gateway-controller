@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -92,6 +93,27 @@ func attachmentReconciler(t *testing.T, objects ...client.Object) *Reconciler {
 		}
 	}
 	return r
+}
+
+func TestNativePraxisAttachmentFailsClosedBeforeLegacyRouteCreation(t *testing.T) {
+	model := attachmentModel("chat", "team", "chat-model", time.Unix(100, 0), gatewayB)
+	r := attachmentReconciler(t)
+	result, err := r.reconcileAttachment(context.Background(), model, attachmentTenant{
+		gateway: gatewayB, namespace: "tenant-b", nativePraxis: true,
+	})
+	if err != nil {
+		t.Fatalf("reconcile native attachment: %v", err)
+	}
+	if result.ready || result.reason != reasonNativeAttachmentUnsupported {
+		t.Fatalf("native attachment result = %#v, want fail-closed unsupported result", result)
+	}
+	route, err := r.getAttachmentRoute(context.Background(), model.Namespace, result.routeName)
+	if err != nil {
+		t.Fatalf("read attachment route: %v", err)
+	}
+	if route != nil {
+		t.Fatalf("native attachment unexpectedly created legacy HTTPRoute %s/%s", route.GetNamespace(), route.GetName())
+	}
 }
 
 func reconcileModel(t *testing.T, r *Reconciler, model *v1alpha1.ExternalModel) {
@@ -3435,6 +3457,134 @@ func TestCredentialCopyOwnedFallsBackToLiveRead(t *testing.T) {
 	foreignCopy := credentialCopy{name: "agc-cred-foreign", sourceNamespace: "llm", sourceName: "api-key", key: "token"}
 	if exists, isOwned, err := r.credentialCopyOwned(context.Background(), "tenant-a", foreignCopy); err != nil || !exists || isOwned {
 		t.Fatalf("foreign copy: exists=%v owned=%v err=%v, want owned=false", exists, isOwned, err)
+	}
+}
+
+func TestGCNativeRoutingWithoutMaaSAcknowledgementRetainsCredentialCopies(t *testing.T) {
+	ctx := context.Background()
+	gatewayNamespace := "gateway-ns"
+	model := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "inference.opendatahub.io/v1alpha1",
+		"kind":       "ExternalModel",
+		"metadata":   map[string]any{"name": "still-active", "namespace": "tenant-ns"},
+		"status": map[string]any{"resolvedRouting": []any{map[string]any{
+			"name": gatewayB.Name, "namespace": gatewayNamespace,
+			"providers": []any{map[string]any{
+				"authentication": map[string]any{"secretRef": map[string]any{
+					"name": "active-provider-key", "namespace": gatewayNamespace,
+				}},
+			}},
+		}}},
+	}}
+	model.SetGroupVersionKind(schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalModel"})
+	activeCopy := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: "active-provider-key", Namespace: gatewayNamespace,
+		Labels: map[string]string{
+			"app.kubernetes.io/managed-by": "ai-gateway-controller",
+			tenant.LabelCredentialCopy:     "true",
+		},
+		Annotations: map[string]string{annotationCredentialSource: "provider-source"},
+	}}
+	staleCopy := activeCopy.DeepCopy()
+	staleCopy.Name = "unreferenced-provider-key"
+	r := attachmentReconciler(t, model, activeCopy, staleCopy)
+
+	if err := r.gcAttachmentState(ctx, gatewayNamespace, nil); err != nil {
+		t.Fatalf("gcAttachmentState: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(activeCopy), &corev1.Secret{}); err != nil {
+		t.Fatalf("native credential copy still named by another ExternalModel was collected: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(staleCopy), &corev1.Secret{}); err != nil {
+		t.Fatalf("unacknowledged native revision allowed stale credential cleanup: %v", err)
+	}
+}
+
+func TestGCNativeRoutingUsesLiveStatusAndProtectsDesiredCopies(t *testing.T) {
+	ctx := context.Background()
+	const gatewayNamespace = "gateway-ns"
+	modelWithCopy := func(name, copyName, resourceVersion string) *unstructured.Unstructured {
+		uid := "uid-" + name
+		model := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "inference.opendatahub.io/v1alpha1",
+			"kind":       "ExternalModel",
+			"metadata": map[string]any{
+				"name": name, "namespace": "tenant-ns", "uid": uid,
+				"generation": int64(1), "resourceVersion": resourceVersion,
+			},
+			"status": map[string]any{"observedGeneration": int64(1), "resolvedRouting": []any{map[string]any{
+				"name": gatewayB.Name, "namespace": gatewayNamespace,
+				"sourceUID": uid, "observedGeneration": int64(1),
+				"modelName": name, "revision": testNativeRoutingRevision,
+				"providers": []any{map[string]any{
+					"authentication": map[string]any{"secretRef": map[string]any{
+						"name": copyName, "namespace": gatewayNamespace,
+					}},
+				}},
+			}}},
+		}}
+		model.SetGroupVersionKind(schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalModel"})
+		return model
+	}
+	copySecret := func(name string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: gatewayNamespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "ai-gateway-controller",
+				tenant.LabelCredentialCopy:     "true",
+			},
+			Annotations: map[string]string{annotationCredentialSource: "provider-source"},
+		}}
+	}
+
+	// The controller cache still shows the withdrawn C binding, while direct
+	// API reads show the updated A binding and another model's active B binding.
+	staleCacheModel := modelWithCopy("changed-model", "withdrawn-provider-key", "1")
+	otherModel := modelWithCopy("other-model", "other-provider-key", "1")
+	r := attachmentReconciler(t,
+		staleCacheModel,
+		otherModel,
+		copySecret("withdrawn-provider-key"),
+		copySecret("active-provider-key"),
+		copySecret("other-provider-key"),
+		copySecret("pending-provider-key"),
+	)
+	currentModel := modelWithCopy("changed-model", "active-provider-key", "10")
+	currentOtherModel := modelWithCopy("other-model", "other-provider-key", "11")
+	changedRef := nativeServingAckModelRefInNamespace("changed-model-ref", "tenant-ns", "changed-model", "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "10")
+	otherRef := nativeServingAckModelRefInNamespace("other-model-ref", "tenant-ns", "other-model", testNativeRoutingRevision, "11")
+	liveReader := fake.NewClientBuilder().
+		WithScheme(controllerTestScheme(t)).
+		WithObjects(currentModel, currentOtherModel, changedRef, otherRef).
+		Build()
+	r.APIReader = liveReader
+
+	// A concurrently resolving home model has already copied its credential,
+	// but has not yet published resolvedRouting. Keep the explicitly supplied
+	// desired copy until that model's own status becomes current.
+	desired := []credentialCopy{{name: "pending-provider-key"}}
+	if err := r.gcTenantStateWithNativeCredentialCopies(ctx, gatewayNamespace, nil, nil, desired); err != nil {
+		t.Fatalf("gc native credential copies: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: gatewayNamespace, Name: "withdrawn-provider-key"}, &corev1.Secret{}); err != nil {
+		t.Fatalf("stale MaaS acknowledgement allowed collection before serving revision update: %v", err)
+	}
+	if err := unstructured.SetNestedField(changedRef.Object, testNativeRoutingRevision, "status", "servedExternalModelRoutingRevision"); err != nil {
+		t.Fatal(err)
+	}
+	if err := liveReader.Update(ctx, changedRef); err != nil {
+		t.Fatalf("update changed model serving acknowledgement: %v", err)
+	}
+	if err := r.gcTenantStateWithNativeCredentialCopies(ctx, gatewayNamespace, nil, nil, desired); err != nil {
+		t.Fatalf("gc after exact serving acknowledgement: %v", err)
+	}
+	for _, name := range []string{"active-provider-key", "other-provider-key", "pending-provider-key"} {
+		if err := r.Get(ctx, client.ObjectKey{Namespace: gatewayNamespace, Name: name}, &corev1.Secret{}); err != nil {
+			t.Errorf("credential copy %q was collected while still desired: %v", name, err)
+		}
+	}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: gatewayNamespace, Name: "withdrawn-provider-key"}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Errorf("withdrawn credential copy remains: %v", err)
 	}
 }
 

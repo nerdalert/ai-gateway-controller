@@ -130,9 +130,10 @@ type ExternalProviderRef struct {
 // ExternalModelStatus defines the observed state of ExternalModel.
 type ExternalModelStatus struct {
 	// Phase represents the current reconciliation phase.
-	// Ready: all networking resources created successfully.
+	// Ready: the provider facts are valid and, for native Praxis, MaaS reports
+	// the current routing revision serving with model authorization ready.
 	// Failed: reconciliation error (e.g., missing ExternalProvider, missing Secret).
-	// This reflects controller reconciliation state, not runtime request health.
+	// This reflects controller reconciliation state, not successful inference health.
 	// +kubebuilder:validation:Enum=Pending;Ready;Failed
 	// +optional
 	Phase string `json:"phase,omitempty"`
@@ -171,6 +172,132 @@ type ExternalModelStatus struct {
 	// +listMapKey=namespace
 	// +listMapKey=name
 	Gateways []ExternalModelGatewayStatus `json:"gateways,omitempty"`
+
+	// ResolvedRouting contains provider facts after AIGC has validated the
+	// ExternalModel, provider references, API formats, paths, transport trust,
+	// and credential references. It is an input to MaaS-owned native Praxis
+	// configuration; it does not attest that any Proxy is serving the revision.
+	// Credential data is never copied into status. Only Kubernetes Secret
+	// references and resource identities are recorded.
+	// +optional
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	ResolvedRouting []ExternalModelResolvedRoutingStatus `json:"resolvedRouting,omitempty"`
+
+	// PendingProviderWithdrawals records native provider routes that were
+	// removed from ResolvedRouting but may still be present in the serving
+	// Praxis revision. AIGC retains each provider's transport until MaaS
+	// acknowledges the current routing revision and ExternalModel resourceVersion
+	// for the recorded Gateway.
+	// +optional
+	// +listType=atomic
+	PendingProviderWithdrawals []ExternalModelProviderWithdrawalStatus `json:"pendingProviderWithdrawals,omitempty"`
+}
+
+// ExternalModelProviderWithdrawalStatus identifies a provider route that must
+// remain available until the current routing snapshot has a serving acknowledgement.
+type ExternalModelProviderWithdrawalStatus struct {
+	// Provider identifies the removed ExternalProvider.
+	Provider NamespacedObjectReference `json:"provider"`
+	// ProviderUID distinguishes a provider recreated with the same name.
+	ProviderUID string `json:"providerUID"`
+	// Gateway identifies the serving revision that must stop referencing Provider.
+	Gateway NamespacedObjectReference `json:"gateway"`
+}
+
+// ExternalModelResolvedRoutingStatus is the validated routing snapshot for a
+// Gateway attachment. Revision is a deterministic digest over the current
+// model/provider generations, resolved route facts, and Secret identities.
+// MaaS must treat it as desired input until its own Proxy/Policy serving gate
+// confirms the same revision.
+type ExternalModelResolvedRoutingStatus struct {
+	// Name and Namespace identify the tenant Gateway whose model-name collision
+	// domain this routing snapshot belongs to.
+	NamespacedObjectReference `json:",inline"`
+
+	// ObservedGeneration and SourceUID identify the ExternalModel revision
+	// resolved by AIGC.
+	// +kubebuilder:validation:Minimum=1
+	ObservedGeneration int64 `json:"observedGeneration"`
+	// +kubebuilder:validation:MinLength=1
+	SourceUID string `json:"sourceUID"`
+
+	// ModelName is the client-facing model identity used for selection.
+	// +kubebuilder:validation:MinLength=1
+	ModelName string `json:"modelName"`
+
+	// Revision is a sha256 digest of the immutable route facts and Secret
+	// resource identities in this entry.
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	Revision string `json:"revision"`
+
+	// Providers are the enabled provider candidates for ModelName. The list is
+	// sorted by provider namespace/name and contains Secret references only. An
+	// empty list is an explicit, revisioned withdrawal for this Gateway.
+	Providers []ExternalModelResolvedProviderStatus `json:"providers"`
+}
+
+// ExternalModelResolvedProviderStatus is one validated provider candidate.
+type ExternalModelResolvedProviderStatus struct {
+	// Provider is the ExternalProvider whose current generation produced this route.
+	Provider           NamespacedObjectReference `json:"provider"`
+	ProviderUID        string                    `json:"providerUID"`
+	ProviderGeneration int64                     `json:"providerGeneration"`
+	ProviderType       string                    `json:"providerType"`
+	// Endpoint is the ExternalProvider FQDN without a scheme or path. Provider
+	// traffic uses TLS; this host is the HTTP authority and TLS SNI/server name.
+	Endpoint string `json:"endpoint"`
+	// Port is the configured TLS port, defaulting to 443.
+	Port int64 `json:"port"`
+	// APIFormat is the validated provider request/response API format.
+	APIFormat string `json:"apiFormat"`
+	// Path is the fully resolved provider request path, including any deployment
+	// or target-model components configured on the ExternalModel binding.
+	Path string `json:"path"`
+	// TargetModel is the provider-specific model or deployment identifier.
+	TargetModel string `json:"targetModel"`
+	// Weight preserves the positive ExternalModel binding weight. It does not
+	// assert that a consuming Praxis static-selection mode supports unequal
+	// weights.
+	Weight int32 `json:"weight"`
+	// Authentication identifies the provider-boundary credential reference and
+	// header. It contains no credential data.
+	Authentication *ExternalModelCredentialReferenceStatus `json:"authentication,omitempty"`
+	// TLS identifies the configured trust source. Native consumers must reject
+	// CAFilePath until their Proxy API can mount that file, and must validate
+	// trust Secret locality before using CredentialRef.
+	TLS *ExternalModelTLSReferenceStatus `json:"tls,omitempty"`
+}
+
+// ExternalModelCredentialReferenceStatus describes the source credential and
+// the tenant-local Secret reference that AIGC prepared for a consumer. Neither
+// reference contains the credential value.
+type ExternalModelCredentialReferenceStatus struct {
+	Strategy string `json:"strategy"`
+	Header   string `json:"header,omitempty"`
+	// SecretRef and its UID/resourceVersion identify the exact credential bytes
+	// the consumer must read. SourceSecretRef identity lets it detect rotation
+	// while AIGC's tenant-local credential copy is being refreshed.
+	SecretRef NamespacedObjectReference `json:"secretRef"`
+	// +kubebuilder:validation:MinLength=1
+	SecretUID string `json:"secretUID"`
+	// +kubebuilder:validation:MinLength=1
+	SecretResourceVersion       string                    `json:"secretResourceVersion"`
+	Key                         string                    `json:"key"`
+	SourceSecretRef             NamespacedObjectReference `json:"sourceSecretRef"`
+	SourceSecretUID             string                    `json:"sourceSecretUID"`
+	SourceSecretResourceVersion string                    `json:"sourceSecretResourceVersion"`
+}
+
+// ExternalModelTLSReferenceStatus describes provider TLS trust inputs. A
+// file path is retained only for legacy consumers; native Praxis consumers
+// must reject it until the Proxy API can mount that trust material.
+type ExternalModelTLSReferenceStatus struct {
+	CAFilePath                      string                     `json:"caFilePath,omitempty"`
+	CredentialRef                   *NamespacedObjectReference `json:"credentialRef,omitempty"`
+	CredentialSecretUID             string                     `json:"credentialSecretUID,omitempty"`
+	CredentialSecretResourceVersion string                     `json:"credentialSecretResourceVersion,omitempty"`
 }
 
 // ExternalModelGatewayStatus is the result for one gateway attachment.
